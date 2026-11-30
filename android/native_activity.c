@@ -6,6 +6,7 @@
 #include "settings.h"
 #include "page_controls.h"
 #include "timeline_projection.h"
+#include "import_worker.h"
 #include "material.h"
 #include <android/input.h>
 #include <android/log.h>
@@ -31,6 +32,9 @@
 #define FC_CANVAS_REFERENCE 0
 #endif
 
+typedef struct ImportedPanel ImportedPanel;
+typedef enum { UI_RESOLVING, UI_LIVE, UI_IMPORTED, UI_IMPORT_RECOVERY } ViewMode;
+
 /* Framework Views present a bounded stored window and provide the IME.
    The typed listener DEX dispatches commands to this existing controller;
    Canvas/Paint remains an explicitly selected comparison lane. */
@@ -48,6 +52,17 @@ typedef struct {
     uint64_t native_context_requests[FC_CONTEXT_TURNS], native_context_focus;
     int native_scroll_pending;
     TimelineProjection timeline;
+    ViewMode mode;
+    ImportWorker *import_worker;
+    ImportedPanel *imported_panel;
+    ImportedView imported_view;
+    uint64_t import_requested, import_display_pending;
+    int imported_attached, import_has_view, import_busy, route_transition, backgrounded;
+    int policy_owned;
+    char import_notice[144];
+    char acceptance_store[80], acceptance_fixture[8];
+    jchar initial_draft[4096];
+    size_t initial_draft_size;
     unsigned char native_response_bytes[FC_VIEW_BYTES];
     size_t native_response_length;
     M3Theme theme;
@@ -81,7 +96,7 @@ typedef struct {
     char message[160], page_notice[80];
 } Presentation;
 enum { UI_PREVIOUS_TURN ← 101, UI_NEXT_TURN, UI_LATEST_TURN, UI_SETUP,
-       UI_SEND, UI_SAVE, UI_CLOSE, UI_PAGE_FIRST ← 201, UI_CONTEXT_FIRST ← 301 };
+       UI_SEND, UI_SAVE, UI_CLOSE, UI_IMPORT_OPEN, UI_PAGE_FIRST ← 201, UI_CONTEXT_FIRST ← 301 };
 
 static void show_settings(Presentation *);
 static void save_settings(Presentation *);
@@ -91,6 +106,17 @@ static void detach_settings(Presentation *);
 static void persist_draft(Presentation *);
 static void material_present(Presentation *);
 static void material_destroy(Presentation *);
+static void imported_panel_destroy(JNIEnv *, ImportedPanel *);
+static void present_imported(Presentation *);
+static void detach_imported(Presentation *);
+static void poll_imported(Presentation *);
+static void open_available_import(Presentation *);
+static void leave_imported(Presentation *);
+static int dispatch_imported(Presentation *, JNIEnv *, jint);
+
+static int live_enabled(const Presentation *presentation) {
+    return presentation->mode == UI_LIVE && !presentation->route_transition;
+}
 
 static uint64_t monotonic_ns(void) {
     struct timespec time;
@@ -364,6 +390,7 @@ static void draw_page_button(JNIEnv *environment, jobject canvas, jobject paint,
     (*environment)->DeleteLocalRef(environment, text);
 }
 static void present_stored_response(Presentation *presentation) {
+    if (presentation->mode != UI_LIVE) { present_imported(presentation); return; }
     if (!FC_CANVAS_REFERENCE) { material_present(presentation); return; }
     if (!presentation->window) return;
     JNIEnv *environment ← presentation->activity->env;
@@ -521,6 +548,7 @@ static void detach_composer(Presentation *presentation) {
     presentation->composer_attached ← 0;
 }
 static void attach_composer(Presentation *presentation) {
+    if (!live_enabled(presentation)) return;
     if (presentation->settings_visible) { attach_settings(presentation); return; }
     if (!FC_CANVAS_REFERENCE && !presentation->native_panel) return;
     if (!presentation->composer || presentation->composer_attached) return;
@@ -648,6 +676,7 @@ static Result editor_bytes(Presentation *presentation, jobject editor, char *byt
     return result;
 }
 static Result submit_composer(Presentation *presentation) {
+    if (!live_enabled(presentation)) return FC_REJECTED;
     if (!presentation->composer || !presentation->composer_attached) {
         report_problem(presentation, "Message input unavailable"); return FC_REJECTED;
     }
@@ -673,6 +702,7 @@ static Result submit_composer(Presentation *presentation) {
     return result;
 }
 static void send_or_cancel(Presentation *presentation) {
+    if (!live_enabled(presentation)) return;
     if (presentation->failure || presentation->timer < 0) return;
     if (presentation->configuration_failure || presentation->settings_visible) {
         report_problem(presentation, "Open Setup to configure the provider"); return;
@@ -734,6 +764,10 @@ static int on_input(int descriptor, int events, void *context) {
     AInputEvent *event;
     while (AInputQueue_getEvent(presentation->input, &event) >= 0) {
         if (AInputQueue_preDispatchEvent(presentation->input, event)) continue;
+        if (!live_enabled(presentation)) {
+            AInputQueue_finishEvent(presentation->input, event, 0);
+            continue;
+        }
         int handled ← 0;
         if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_MOTION) {
             int action ← AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK;
@@ -846,12 +880,14 @@ static int on_input(int descriptor, int events, void *context) {
 static int on_tick(int descriptor, int events, void *context) {
     (void)events;
     Presentation *presentation ← context;
+    uint64_t ticks;
+    if (read(descriptor, &ticks, sizeof(ticks)) != sizeof(ticks)) return 1;
+    poll_imported(presentation);
+    if (!live_enabled(presentation)) return 1;
     if (presentation->acceptance_pending && presentation->composer_attached) {
         presentation->acceptance_pending ← 0;
         send_or_cancel(presentation);
     }
-    uint64_t ticks;
-    if (read(descriptor, &ticks, sizeof(ticks)) != sizeof(ticks)) return 1;
     uint64_t draft_now ← monotonic_ns();
     if (draft_now - presentation->draft_check_ns >= 1000000000u) {
         presentation->draft_check_ns ← draft_now;
@@ -925,7 +961,13 @@ static void window_created(ANativeActivity *activity, ANativeWindow *window) {
 }
 static void window_destroyed(ANativeActivity *activity, ANativeWindow *window) {
     Presentation *presentation ← activity->instance;
-    if (presentation->window == window) { detach_settings(presentation); detach_composer(presentation); ANativeWindow_release(window); presentation->window ← NULL; }
+    if (presentation->window == window) {
+        detach_settings(presentation);
+        detach_composer(presentation);
+        detach_imported(presentation);
+        ANativeWindow_release(window);
+        presentation->window ← NULL;
+    }
 }
 static void redraw(ANativeActivity *activity, ANativeWindow *window) {
     (void)window; present_stored_response(activity->instance);
@@ -933,6 +975,7 @@ static void redraw(ANativeActivity *activity, ANativeWindow *window) {
 static void content_changed(ANativeActivity *activity, const ARect *rectangle) {
     Presentation *presentation ← activity->instance;
     presentation->content_bottom ← rectangle->bottom;
+    if (presentation->mode != UI_LIVE) { present_imported(presentation); return; }
     if (presentation->settings_visible) {
         attach_settings(presentation);
         present_stored_response(presentation); return;
@@ -970,17 +1013,24 @@ static void input_destroyed(ANativeActivity *activity, AInputQueue *queue) {
     AInputQueue_detachLooper(queue);
     presentation->input ← NULL;
 }
-static void resumed(ANativeActivity *activity) { attach_composer(activity->instance); }
+static void resumed(ANativeActivity *activity) {
+    Presentation *presentation ← activity->instance;
+    presentation->backgrounded ← 0;
+    if (presentation->mode == UI_LIVE) attach_composer(presentation);
+    else present_imported(presentation);
+}
 static void stopped(ANativeActivity *activity) {
     Presentation *presentation ← activity->instance;
     persist_draft(presentation);
+    presentation->backgrounded ← 1;
     detach_settings(presentation);
     detach_composer(presentation);
+    detach_imported(presentation);
 }
 static void *save_draft(ANativeActivity *activity, size_t *size) {
     Presentation *presentation ← activity->instance;
     *size ← 0;
-    if (!presentation->composer) return NULL;
+    if (!live_enabled(presentation) || !presentation->composer) return NULL;
     JNIEnv *environment ← activity->env;
     if ((*environment)->PushLocalFrame(environment, 8) < 0) return NULL;
     jobject editable ← (*environment)->CallObjectMethod(environment, presentation->composer,
@@ -1007,6 +1057,9 @@ static void destroyed(ANativeActivity *activity) {
     Presentation *presentation ← activity->instance;
     detach_settings(presentation);
     detach_composer(presentation);
+    detach_imported(presentation);
+    if (presentation->imported_panel) imported_panel_destroy(activity->env, presentation->imported_panel);
+    if (presentation->import_worker) stop_import_worker(presentation->import_worker);
     material_destroy(presentation);
     if (presentation->http2) transport_boundary_close(&presentation->network);
     else if (presentation->running && !presentation->conversation.poisoned) fixture_transport_lost(&presentation->transport);
@@ -1019,8 +1072,8 @@ static void destroyed(ANativeActivity *activity) {
     for (unsigned index ← 0; index < 6; index++)
         if (presentation->settings_fields[index]) (*activity->env)->DeleteGlobalRef(activity->env, presentation->settings_fields[index]);
     if (presentation->window) ANativeWindow_release(presentation->window);
-    conversation_close(&presentation->conversation);
-    policy_close();
+    if (presentation->mode == UI_LIVE) conversation_close(&presentation->conversation);
+    if (presentation->policy_owned) policy_close();
     free(presentation);
     activity->instance ← NULL;
 }
@@ -1082,6 +1135,7 @@ static Result configure_legacy_transport(Presentation *presentation) {
 }
 #include "provider_setup.inc"
 #include "material_panel.inc"
+#include "imported_panel.inc"
 static int acceptance_intent(Presentation *presentation, char *store, size_t capacity, char *fixture) {
     JNIEnv *environment ← presentation->activity->env;
     if ((*environment)->PushLocalFrame(environment, 12) < 0) return -1;
@@ -1120,20 +1174,225 @@ static int acceptance_intent(Presentation *presentation, char *store, size_t cap
     (*environment)->PopLocalFrame(environment, NULL);
     return result;
 }
+static void detach_imported(Presentation *p) {
+    if (!p->imported_attached) return;
+    activity_content_detach(p, imported_panel_view(p->imported_panel));
+    p->imported_attached ← 0;
+}
+
+static void present_imported(Presentation *p) {
+    if (FC_CANVAS_REFERENCE || p->backgrounded) return;
+    JNIEnv *e ← p->activity->env;
+    if (!p->imported_panel) {
+        jobject listener ← material_listener(p, e);
+        if (listener) p->imported_panel ← create_imported_panel(e, p->activity->clazz, listener,
+                                                               m3_theme(e, p->activity->clazz));
+        if (!p->imported_panel) {
+            clear_java_failure(p, e);
+            report_problem(p, "Imported presentation unavailable");
+            return;
+        }
+    }
+    if (!p->imported_attached)
+        p->imported_attached ← activity_content_attach(p, imported_panel_view(p->imported_panel));
+    if (!p->imported_attached) return;
+    imported_panel_present(e, p->imported_panel, p->import_has_view ? &p->imported_view : NULL,
+                           p->import_notice, p->import_busy || p->route_transition);
+    if (clear_java_failure(p, e) || !p->import_display_pending) return;
+    uint64_t generation ← p->import_display_pending;
+    p->import_display_pending ← 0;
+    if (generation != p->import_requested || !accept_import_worker(p->import_worker, generation)) return;
+    const ImportedView *view ← &p->imported_view;
+    __android_log_print(ANDROID_LOG_INFO, "FastChat",
+        "imported_view_generation=%llu snapshot=%s message=%s offset=%llu length=%zu opaque=%d",
+        (unsigned long long)generation, view->cursor.snapshot, view->cursor.message,
+        (unsigned long long)view->cursor.offset, view->page.length, view->page.has_invalid_utf8 || view->page.has_nul);
+}
+
+static void open_available_import(Presentation *p) {
+    if (!live_enabled(p) || p->acceptance || !p->import_worker || p->settings_visible) return;
+    if (p->running || p->network.active || p->network.pending || p->conversation.phase == CANCEL_PENDING) {
+        report_problem(p, "Wait for the live request to finish before opening an import");
+        return;
+    }
+    persist_draft(p);
+    uint64_t generation ← import_worker_open_available(p->import_worker);
+    if (!generation) return;
+    p->import_requested ← generation;
+    p->route_transition ← 1;
+    snprintf(p->message, sizeof(p->message), "Opening imported conversation");
+}
+
+static void leave_imported(Presentation *p) {
+    if (!p->import_worker) { ANativeActivity_finish(p->activity); return; }
+    if (p->mode == UI_RESOLVING || p->route_transition) return;
+    uint64_t generation ← import_worker_live(p->import_worker);
+    if (!generation) return;
+    p->import_requested ← generation;
+    p->route_transition ← 1;
+    snprintf(p->import_notice, sizeof(p->import_notice), "Opening live conversation");
+    present_imported(p);
+}
+
+static int dispatch_imported(Presentation *p, JNIEnv *e, jint identity) {
+    if (!p->imported_attached || p->route_transition || p->mode == UI_RESOLVING) return 0;
+    ImportedViewAction action;
+    ImportedPanelAction handled ← imported_panel_action(e, p->imported_panel, identity, &action);
+    if (handled == IMPORTED_PANEL_RETURN_TO_LIVE) leave_imported(p);
+    if (handled == IMPORTED_PANEL_REQUEST && p->mode == UI_IMPORTED && !p->import_busy && p->import_has_view) {
+        uint64_t generation ← import_worker_move(p->import_worker, action);
+        if (generation) {
+            p->import_display_pending ← 0;
+            p->import_requested ← generation;
+            p->import_busy ← 1;
+            p->import_notice[0] ← 0;
+            present_imported(p);
+        }
+    }
+    clear_java_failure(p, e);
+    return handled != IMPORTED_PANEL_IGNORED;
+}
+
+static void begin_live(Presentation *p) {
+    ANativeActivity *activity ← p->activity;
+    p->mode ← UI_LIVE;
+    detach_imported(p);
+    if (p->imported_panel) {
+        imported_panel_destroy(activity->env, p->imported_panel);
+        p->imported_panel ← NULL;
+    }
+    char path[4096];
+    int count ← snprintf(path, sizeof(path), "%s/%s", activity->internalDataPath,
+                         p->acceptance == 1 ? p->acceptance_store : "conversation");
+    p->policy_owned ← 1;
+    if (p->acceptance < 0 || count < 0 || (size_t)count >= sizeof(path)
+        || conversation_open(&p->conversation, path) != FC_OK || policy_open() != FC_OK) {
+        p->failure ← 1;
+        report_problem(p, "Store unavailable: submission disabled");
+    }
+    __android_log_print(ANDROID_LOG_INFO, "FastChat", "source=%s replay_ns=%llu", FC_SOURCE_REVISION,
+        (unsigned long long)(monotonic_ns() - p->created_ns));
+    /* The isolated live acceptance store uses the deterministic backend. */
+    if (!p->failure && !p->acceptance && configure_transport(p) != FC_OK) {
+        p->configuration_failure ← 1;
+        report_problem(p, "Explicit transport profile unavailable; submission disabled");
+    }
+    create_composer(p);
+    if (!FC_CANVAS_REFERENCE) create_material_panel(p);
+    if (!p->acceptance) {
+        size_t length ← 0;
+        if (private_file_read(activity->internalDataPath, "composer.draft", p->draft_checkpoint,
+            sizeof(p->draft_checkpoint), &length) == FC_OK && length % sizeof(jchar) == 0) {
+            p->draft_checkpoint_size ← length;
+            if (!p->initial_draft_size) {
+                memcpy(p->initial_draft, p->draft_checkpoint, length);
+                p->initial_draft_size ← length;
+            }
+        }
+    }
+    if (p->composer && p->initial_draft_size) {
+        JNIEnv *e ← activity->env;
+        jstring draft ← (*e)->NewString(e, p->initial_draft, (jsize)(p->initial_draft_size ÷ sizeof(jchar)));
+        (*e)->CallVoidMethod(e, p->composer, method(e, p->composer, "setText", "(Ljava/lang/CharSequence;)V"), draft);
+        (*e)->DeleteLocalRef(e, draft);
+        clear_java_failure(p, e);
+    }
+    private_bytes_clear(p->initial_draft, sizeof(p->initial_draft));
+    p->initial_draft_size ← 0;
+    __android_log_print(ANDROID_LOG_INFO, "FastChat", "native_slice=ready policy=%s recovered_partial=%d",
+        renderer_follows_prefixes() ? "streaming" : "disk-first", p->conversation.recovered_partial);
+    __android_log_print(ANDROID_LOG_INFO, "FastChat", "source=%s store=%s phase=%s request=%llu attempt=%llu committed=%llu session_ns=%llu",
+        FC_SOURCE_REVISION, p->acceptance == 1 ? p->acceptance_store : "conversation", phase_name(p->conversation.phase),
+        (unsigned long long)p->conversation.request, (unsigned long long)p->conversation.attempt,
+        (unsigned long long)p->conversation.extents.committed, (unsigned long long)p->created_ns);
+    if (!p->failure && p->composer && p->acceptance_fixture[0]) {
+        JNIEnv *e ← activity->env;
+        jstring prompt ← (*e)->NewStringUTF(e, p->acceptance_fixture);
+        (*e)->CallVoidMethod(e, p->composer, method(e, p->composer, "setText", "(Ljava/lang/CharSequence;)V"), prompt);
+        (*e)->DeleteLocalRef(e, prompt);
+        if (!clear_java_failure(p, e)) p->acceptance_pending ← 1;
+    }
+    if (!p->backgrounded) attach_composer(p);
+    present_stored_response(p);
+}
+
+static void poll_imported(Presentation *p) {
+    if (!p->import_worker) return;
+    ImportWorkerResult result;
+    if (poll_import_worker(p->import_worker, &result) && result.generation == p->import_requested) {
+        p->import_busy ← 0;
+        if (p->route_transition) {
+            int changed ← p->mode == UI_LIVE
+                ? result.mode == IMPORT_ROUTE_IMPORTED && (result.result == IMPORT_READING_OK || result.result == IMPORT_READING_END)
+                : result.mode == IMPORT_ROUTE_LIVE && result.result == IMPORT_READING_OK;
+            if (changed) {
+                JNIEnv *e ← p->activity->env;
+                jobject activity ← p->activity->clazz;
+                (*e)->CallVoidMethod(e, activity, method(e, activity, "recreate", "()V"));
+                if (clear_java_failure(p, e)) ANativeActivity_finish(p->activity);
+                return;
+            }
+            p->route_transition ← 0;
+            if (p->mode == UI_LIVE) {
+                report_problem(p, "Open one admitted import at a time. Check the private import store.");
+                return;
+            }
+            snprintf(p->import_notice, sizeof(p->import_notice), "Live mode could not be saved");
+        } else if (p->mode == UI_RESOLVING && result.mode == IMPORT_ROUTE_LIVE) {
+            begin_live(p);
+            return;
+        } else {
+            if (p->mode == UI_RESOLVING) {
+                private_bytes_clear(p->initial_draft, sizeof(p->initial_draft));
+                p->initial_draft_size ← 0;
+            }
+            p->mode ← result.mode == IMPORT_ROUTE_IMPORTED ? UI_IMPORTED : UI_IMPORT_RECOVERY;
+            if (result.has_view) {
+                p->imported_view ← result.view;
+                p->import_has_view ← 1;
+                p->import_display_pending ← result.generation;
+                p->import_notice[0] ← 0;
+            } else if (result.keep_view) {
+                snprintf(p->import_notice, sizeof(p->import_notice), "%s",
+                    result.result == IMPORT_READING_END ? "No further message or exchange" : "The requested part could not be opened");
+            } else {
+                p->import_has_view ← 0;
+                p->import_display_pending ← 0;
+                snprintf(p->import_notice, sizeof(p->import_notice), "%s", p->mode == UI_IMPORT_RECOVERY
+                    ? "Imported position or snapshot unavailable" : "This snapshot has no selected messages");
+            }
+        }
+    }
+    uint64_t saved;
+    ImportReadingResult persisted;
+    if (poll_import_worker_persistence(p->import_worker, &saved, &persisted)) {
+        __android_log_print(ANDROID_LOG_INFO, "FastChat", "imported_position_generation=%llu result=%d",
+            (unsigned long long)saved, persisted);
+        if (saved == p->import_requested && persisted != IMPORT_READING_OK && p->mode == UI_IMPORTED)
+            snprintf(p->import_notice, sizeof(p->import_notice), "Reading position could not be saved");
+    }
+    if (p->mode != UI_LIVE) present_imported(p);
+}
+
 __attribute__((visibility("default")))
 void ANativeActivity_onCreate(ANativeActivity *activity, void *saved, size_t saved_size) {
-    Presentation *presentation ← calloc(1, sizeof(*presentation));
-    if (!presentation) { ANativeActivity_finish(activity); return; }
-    presentation->activity ← activity;
-    presentation->timer ← -1;
-    presentation->draft_checkpoint_size ← SIZE_MAX;
-    presentation->density ← 1;
-    fc_page_reset(&presentation->page);
-    presentation->pressed_button ← FC_PAGE_NONE;
-    presentation->conversation.journal ← -1;
-    presentation->conversation.response ← -1;
-    presentation->created_ns ← monotonic_ns();
-    activity->instance ← presentation;
+    Presentation *p ← calloc(1, sizeof(*p));
+    if (!p) { ANativeActivity_finish(activity); return; }
+    p->activity ← activity;
+    p->timer ← -1;
+    p->draft_checkpoint_size ← SIZE_MAX;
+    p->density ← 1;
+    fc_page_reset(&p->page);
+    p->pressed_button ← FC_PAGE_NONE;
+    p->conversation.directory ← -1;
+    p->conversation.journal ← -1;
+    p->conversation.response ← -1;
+    p->created_ns ← monotonic_ns();
+    if (saved && saved_size && saved_size <= sizeof(p->initial_draft) && saved_size % sizeof(jchar) == 0) {
+        memcpy(p->initial_draft, saved, saved_size);
+        p->initial_draft_size ← saved_size;
+    }
+    activity->instance ← p;
     activity->callbacks->onDestroy ← destroyed;
     activity->callbacks->onResume ← resumed;
     activity->callbacks->onStop ← stopped;
@@ -1145,69 +1404,38 @@ void ANativeActivity_onCreate(ANativeActivity *activity, void *saved, size_t sav
     activity->callbacks->onContentRectChanged ← content_changed;
     activity->callbacks->onInputQueueCreated ← input_created;
     activity->callbacks->onInputQueueDestroyed ← input_destroyed;
-    char path[4096];
-    char acceptance_store[80] ← {0}, acceptance_fixture[8] ← {0};
-    int acceptance ← acceptance_intent(presentation, acceptance_store, sizeof(acceptance_store), acceptance_fixture);
-    presentation->acceptance ← acceptance;
-    int count ← snprintf(path, sizeof(path), "%s/%s", activity->internalDataPath,
-                         acceptance == 1 ? acceptance_store : "conversation");
-    if (acceptance < 0 || count < 0 || (size_t)count >= sizeof(path) || conversation_open(&presentation->conversation, path) != FC_OK || policy_open() != FC_OK) {
-        presentation->failure ← 1;
-        report_problem(presentation, "Store unavailable: submission disabled");
-    }
-    __android_log_print(ANDROID_LOG_INFO, "FastChat", "source=%s replay_ns=%llu", FC_SOURCE_REVISION,
-        (unsigned long long)(monotonic_ns() - presentation->created_ns));
-    /* A named acceptance store always selects the deterministic backend.
-       It never opens the ordinary conversation or reads account settings. */
-    if (!presentation->failure && !acceptance && configure_transport(presentation) != FC_OK) {
-        presentation->configuration_failure ← 1;
-        report_problem(presentation, "Explicit transport profile unavailable; submission disabled");
-    }
+    p->acceptance ← acceptance_intent(p, p->acceptance_store, sizeof(p->acceptance_store), p->acceptance_fixture);
     if (!FC_CANVAS_REFERENCE && !m3_framework_window(activity->env, activity->clazz)) {
-        presentation->failure ← 1;
-        clear_java_failure(presentation, activity->env);
-        report_problem(presentation, "Framework window ownership unavailable");
+        clear_java_failure(p, activity->env);
+        report_problem(p, "Framework window ownership unavailable");
         ANativeActivity_finish(activity);
         return;
     }
     if (!FC_CANVAS_REFERENCE)
         __android_log_print(ANDROID_LOG_INFO, "FastChat", "framework_window=normal-view-surface-and-input");
-    create_composer(presentation);
-    if (!FC_CANVAS_REFERENCE) create_material_panel(presentation);
-    jchar disk_draft[4096];
-    size_t disk_draft_size ← 0;
-    if (!acceptance && !saved && private_file_read(activity->internalDataPath, "composer.draft",
-        disk_draft, sizeof(disk_draft), &disk_draft_size) == FC_OK && disk_draft_size % sizeof(jchar) == 0) {
-        saved ← disk_draft; saved_size ← disk_draft_size;
-    }
-    if (presentation->composer && saved && saved_size && saved_size <= 4096*sizeof(jchar) && saved_size % sizeof(jchar) == 0) {
-        JNIEnv *environment ← activity->env;
-        jstring draft ← (*environment)->NewString(environment, saved, (jsize)(saved_size ÷ sizeof(jchar)));
-        (*environment)->CallVoidMethod(environment, presentation->composer,
-            method(environment, presentation->composer, "setText", "(Ljava/lang/CharSequence;)V"), draft);
-        (*environment)->DeleteLocalRef(environment, draft);
-        clear_java_failure(presentation, environment);
-    }
-    presentation->looper ← ALooper_forThread();
-    if (!presentation->looper) presentation->looper ← ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
-    presentation->timer ← timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
-    if (presentation->timer >= 0) {
+    p->looper ← ALooper_forThread();
+    if (!p->looper) p->looper ← ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
+    p->timer ← timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+    if (p->timer >= 0) {
         struct itimerspec interval ← { {0, 120000000}, {0, 120000000} };
-        timerfd_settime(presentation->timer, 0, &interval, NULL);
-        ALooper_addFd(presentation->looper, presentation->timer, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, on_tick, presentation);
-    } else report_problem(presentation, "Fixture timer unavailable");
-    __android_log_print(ANDROID_LOG_INFO, "FastChat", "native_slice=ready policy=%s recovered_partial=%d",
-        renderer_follows_prefixes() ? "streaming" : "disk-first", presentation->conversation.recovered_partial);
-    __android_log_print(ANDROID_LOG_INFO, "FastChat", "source=%s store=%s phase=%s request=%llu attempt=%llu committed=%llu session_ns=%llu",
-        FC_SOURCE_REVISION, acceptance == 1 ? acceptance_store : "conversation", phase_name(presentation->conversation.phase),
-        (unsigned long long)presentation->conversation.request, (unsigned long long)presentation->conversation.attempt,
-        (unsigned long long)presentation->conversation.extents.committed, (unsigned long long)presentation->created_ns);
-    if (!presentation->failure && presentation->composer && acceptance_fixture[0]) {
-        JNIEnv *environment ← activity->env;
-        jstring prompt ← (*environment)->NewStringUTF(environment, acceptance_fixture);
-        (*environment)->CallVoidMethod(environment, presentation->composer,
-            method(environment, presentation->composer, "setText", "(Ljava/lang/CharSequence;)V"), prompt);
-        (*environment)->DeleteLocalRef(environment, prompt);
-        if (!clear_java_failure(presentation, environment)) presentation->acceptance_pending ← 1;
+        if (timerfd_settime(p->timer, 0, &interval, NULL) < 0 ||
+            ALooper_addFd(p->looper, p->timer, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, on_tick, p) < 0) {
+            close(p->timer);
+            p->timer ← -1;
+        }
+    }
+    if (p->acceptance || FC_CANVAS_REFERENCE) { begin_live(p); return; }
+    char state_path[4096], store_path[4096];
+    int state_length ← snprintf(state_path, sizeof(state_path), "%s/imported-reading", activity->internalDataPath);
+    int store_length ← snprintf(store_path, sizeof(store_path), "%s/imported-snapshots", activity->internalDataPath);
+    if (p->timer >= 0 && state_length > 0 && (size_t)state_length < sizeof(state_path)
+        && store_length > 0 && (size_t)store_length < sizeof(store_path))
+        p->import_worker ← start_import_worker(state_path, store_path);
+    if (!p->import_worker) {
+        p->mode ← UI_IMPORT_RECOVERY;
+        snprintf(p->import_notice, sizeof(p->import_notice), "FastChat could not resolve the private reading state");
+    } else {
+        p->import_requested ← 1;
+        snprintf(p->import_notice, sizeof(p->import_notice), "Opening conversation");
     }
 }

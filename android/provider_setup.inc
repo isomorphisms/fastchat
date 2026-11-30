@@ -126,6 +126,7 @@ static void detach_settings(Presentation *presentation) {
     presentation->settings_attached ← 0;
 }
 static void attach_settings(Presentation *presentation) {
+    if (!live_enabled(presentation)) return;
     if (!presentation->settings_visible || !presentation->settings_panel) return;
     if (presentation->native_panel) {
         JNIEnv *e ← presentation->activity->env;
@@ -169,6 +170,7 @@ static void attach_settings(Presentation *presentation) {
     (*environment)->PopLocalFrame(environment, NULL);
 }
 static void show_settings(Presentation *presentation) {
+    if (!live_enabled(presentation)) return;
     if (presentation->running || presentation->acceptance) {
         report_problem(presentation, "Stop generation before changing providers"); return;
     }
@@ -261,6 +263,7 @@ static void close_settings(Presentation *presentation) {
     present_stored_response(presentation);
 }
 static void save_settings(Presentation *presentation) {
+    if (!live_enabled(presentation)) return;
     ProviderSettings settings;
     memset(&settings, 0, sizeof(settings));
     char format[32];
@@ -296,7 +299,7 @@ static void save_settings(Presentation *presentation) {
     present_stored_response(presentation);
 }
 static void persist_draft(Presentation *presentation) {
-    if (presentation->acceptance || !presentation->composer) return;
+    if (!live_enabled(presentation) || presentation->acceptance || !presentation->composer) return;
     JNIEnv *environment ← presentation->activity->env;
     if ((*environment)->PushLocalFrame(environment, 8) < 0) return;
     jobject editable ← (*environment)->CallObjectMethod(environment, presentation->composer,
