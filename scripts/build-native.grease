@@ -44,7 +44,11 @@ var builtin = $("$compiler" "-B$support/" -print-file-name=include)
 test -f "$builtin/stdatomic.h"
 test -f "$builtin/stddef.h"
 var machine = $("$compiler" -dumpmachine)
-test "$machine" = "$gnu_target"
+if (abi === 'x86_64') {
+  test "$machine" = "$gnu_target" || test "$machine" = x86_64-pc-linux-gnu
+} else {
+  test "$machine" = "$gnu_target"
+}
 var identity = $("$compiler" --version)
 echo "$identity" | rg -q '\(GCC\)'
 var revision = $(git -C "$repository" rev-parse HEAD)
@@ -54,9 +58,9 @@ test "$lua_revision" = 87306483cec50f8c750a22dda1d0742246fad756
 git -C "$lua" diff --quiet HEAD -- '*.c' '*.h'
 mkdir -p "$output"
 var flags = ['-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-fPIC', '-fvisibility=hidden', '-ffunction-sections', '-fdata-sections', '-D_FILE_OFFSET_BITS=64', '-D__ANDROID__', '-D__ANDROID_API__=26', '-D__ANDROID_MIN_SDK_VERSION__=26', '-DBIONIC_IOCTL_NO_SIGNEDNESS_OVERLOAD'] ++ target_flags
-for source in (['conversation', 'render_policy', 'fixture_transport', 'provider', 'transport_boundary', 'settings']) {
+for source in (['conversation', 'render_policy', 'fixture_transport', 'provider', 'transport_boundary', 'settings', 'import_snapshot', 'import_publish', 'import_ingress', 'import_navigation', 'import_pages', 'import_view', 'import_route', 'import_worker']) {
   "$compiler" "-B$support/" "--sysroot=$sysroot" -nostdinc -isystem "$builtin" -isystem "$sysroot/usr/include" \
-    -isystem "$sysroot/usr/include/$header_target" "-I$repository/src" \
+    -isystem "$sysroot/usr/include/$header_target" "-I$repository/src" "-I$http2/include" \
     "-I$repository/third-party/appendfat-arena" "-I$lua" "-I$repository/transport/native" \
     "-DFC_POLICY_SOURCE=\"$repository/policy/composition.lua\"" @flags \
     -c "$repository/src/$source.c" -o "$output/$source.o"
@@ -81,7 +85,10 @@ for source in (['curl_transport', 'sse', 'provider_framing']) {
 "$host/bin/ld.lld" -shared -soname libfastchat.so --no-undefined --hash-style=both --gc-sections \
   -z relro -z now -z max-page-size=16384 \
   "$sysroot/usr/lib/$header_target/26/crtbegin_so.o" \
-  "$output/conversation.o" "$output/render_policy.o" "$output/fixture_transport.o" "$output/provider.o" "$output/transport_boundary.o" "$output/settings.o" "$output/appendfat_arena.o" "$output/native_activity.o" "$output/icky-lua.o" \
+  "$output/conversation.o" "$output/render_policy.o" "$output/fixture_transport.o" "$output/provider.o" "$output/transport_boundary.o" "$output/settings.o" \
+  "$output/import_snapshot.o" "$output/import_publish.o" "$output/import_ingress.o" \
+  "$output/import_navigation.o" "$output/import_pages.o" "$output/import_view.o" "$output/import_route.o" "$output/import_worker.o" \
+  "$output/appendfat_arena.o" "$output/native_activity.o" "$output/icky-lua.o" \
   "$output/curl_transport.o" "$output/sse.o" "$output/provider_framing.o" \
   "$http2/lib/libcurl.a" "$http2/lib/libnghttp2.a" "$http2/lib/libssl.a" "$http2/lib/libcrypto.a" \
   "-L$sysroot/usr/lib/$header_target/26" "-L$sysroot/usr/lib/$header_target" \

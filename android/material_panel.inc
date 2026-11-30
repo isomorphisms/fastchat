@@ -98,7 +98,7 @@ static void material_copy(Presentation *p, JNIEnv *e) {
 static void material_action(JNIEnv *e, jobject listener, jobject clicked) {
     (void)listener;
     Presentation *p ← material_owner;
-    if (!p || e != p->activity->env || !p->native_panel) return;
+    if (!p || e != p->activity->env || (!p->native_panel && !p->imported_panel)) return;
     if ((*e)->PushLocalFrame(e, 48) < 0) return;
     jobject context ← (*e)->CallObjectMethod(e, clicked,
         method(e, clicked, "getContext", "()Landroid/content/Context;"));
@@ -106,7 +106,14 @@ static void material_action(JNIEnv *e, jobject listener, jobject clicked) {
         (*e)->PopLocalFrame(e, NULL); return; /* retired Activity cannot command a new owner */
     }
     jint identity ← (*e)->CallIntMethod(e, clicked, method(e, clicked, "getId", "()I"));
-    if (identity == UI_SEND) send_or_cancel(p);
+    if (p->mode != UI_LIVE) {
+        dispatch_imported(p, e, identity);
+        (*e)->PopLocalFrame(e, NULL);
+        return;
+    }
+    if (!live_enabled(p)) { (*e)->PopLocalFrame(e, NULL); return; }
+    if (identity == UI_IMPORT_OPEN) open_available_import(p);
+    else if (identity == UI_SEND) send_or_cancel(p);
     else if (identity == UI_SETUP) show_settings(p);
     else if (identity == UI_SAVE) save_settings(p);
     else if (identity == UI_CLOSE) close_settings(p);
@@ -137,9 +144,9 @@ static jobject material_button(Presentation *p, JNIEnv *e, jobject row, int iden
     m3_add(e, row, button, 0, -2, 1.0f);
     return button;
 }
-static void create_material_panel(Presentation *p) {
-    JNIEnv *e ← p->activity->env;
-    if ((*e)->PushLocalFrame(e, 80) < 0) return;
+static jobject material_listener(Presentation *p, JNIEnv *e) {
+    if (p->native_listener) return p->native_listener;
+    if ((*e)->PushLocalFrame(e, 12) < 0) return NULL;
     jobject activity ← p->activity->clazz;
     /* NativeActivity is a framework class. Resolve the companion DEX through
      * the application's ClassLoader rather than FindClass's boot loader. */
@@ -147,11 +154,25 @@ static void create_material_panel(Presentation *p) {
     jstring name ← (*e)->NewStringUTF(e, "org.isomorphisms.nativeui.Action");
     jclass action_type ← (jclass)(*e)->CallObjectMethod(e, loader,
         method(e, loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;"), name);
-    if (!action_type || clear_java_failure(p, e)) { (*e)->PopLocalFrame(e, NULL); return; }
+    if (clear_java_failure(p, e) || !action_type) { (*e)->PopLocalFrame(e, NULL); return NULL; }
     JNINativeMethod callbacks[] ← {{ "onClick", "(Landroid/view/View;)V", (void *)material_action }};
-    if ((*e)->RegisterNatives(e, action_type, callbacks, 1) != 0) { (*e)->PopLocalFrame(e, NULL); return; }
+    if ((*e)->RegisterNatives(e, action_type, callbacks, 1) != 0) {
+        clear_java_failure(p, e);
+        (*e)->PopLocalFrame(e, NULL);
+        return NULL;
+    }
     jobject listener ← (*e)->NewObject(e, action_type, (*e)->GetMethodID(e, action_type, "<init>", "()V"));
-    p->native_listener ← (*e)->NewGlobalRef(e, listener);
+    if (!clear_java_failure(p, e) && listener) p->native_listener ← (*e)->NewGlobalRef(e, listener);
+    if (p->native_listener) material_owner ← p;
+    (*e)->PopLocalFrame(e, NULL);
+    return p->native_listener;
+}
+static void create_material_panel(Presentation *p) {
+    JNIEnv *e ← p->activity->env;
+    if ((*e)->PushLocalFrame(e, 80) < 0) return;
+    jobject activity ← p->activity->clazz;
+    jobject listener ← material_listener(p, e);
+    if (!listener) { (*e)->PopLocalFrame(e, NULL); return; }
     p->theme ← m3_theme(e, activity);
     jobject window ← (*e)->CallObjectMethod(e, activity, method(e, activity, "getWindow", "()Landroid/view/Window;"));
     (*e)->CallVoidMethod(e, window, method(e, window, "setStatusBarColor", "(I)V"), p->theme.surface);
@@ -176,6 +197,10 @@ static void create_material_panel(Presentation *p) {
     }
     material_button(p, e, navigation, UI_SETUP, "Setup", 0);
     m3_add(e, root, navigation, -1, -2, 0.0f);
+    if (!p->acceptance) {
+        jobject imported ← m3_button(e, activity, listener, p->theme, UI_IMPORT_OPEN, "Imported conversation", 0);
+        m3_add(e, root, imported, -1, -2, 0.0f);
+    }
     jobject status ← m3_new(e, activity, "android/widget/TextView");
     jstring empty ← (*e)->NewStringUTF(e, "");
     m3_text(e, status, empty, p->theme, 14.0f); m3_add(e, root, status, -1, -2, 0.0f);
@@ -253,6 +278,7 @@ static void create_material_panel(Presentation *p) {
 }
 
 static void material_present(Presentation *p) {
+    if (!live_enabled(p)) return;
     if (!p->native_panel || !p->composer_attached || p->settings_visible) return;
     JNIEnv *e ← p->activity->env;
     if ((*e)->PushLocalFrame(e, 32) < 0) return;
