@@ -120,12 +120,13 @@ static ImportReadingResult parse_message(char *record, const char *component, Im
         || !read_component_or_none(values[7], message->next_exchange)) return IMPORT_READING_INVALID;
     if (strcmp(component, message->exchange) && (message->previous_exchange[0] || message->next_exchange[0]))
         return IMPORT_READING_INVALID;
-    if (!message->exchange[0])
-        return message->previous[0] || message->next[0] ? IMPORT_READING_INVALID : IMPORT_READING_UNSELECTED;
     strcpy(message->parent, values[4]);
     strcpy(message->component, component);
+    strcpy(message->body_digest, values[10]);
     message->role ← (ImportedRole)role;
     message->state ← (ImportedBodyState)state;
+    if (!message->exchange[0])
+        return message->previous[0] || message->next[0] ? IMPORT_READING_INVALID : IMPORT_READING_UNSELECTED;
     return IMPORT_READING_OK;
 }
 

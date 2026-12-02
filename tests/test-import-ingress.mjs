@@ -26,7 +26,9 @@ function write(parent, name, bytes) {
   writeFileSync(path.join(parent, name), bytes, { mode: 0o600 });
 }
 
-function fixture(name) {
+const branch = 'n'.repeat(64);
+
+function fixture(name, { alternate = false, mutate = () => {} } = {}) {
   const root = directory(scratch, name);
   const body = Buffer.from([0x66, 0, 0x0d, 0x0a, 0xff]);
   const bodyHash = createHash('sha256').update(body).digest('hex');
@@ -38,7 +40,17 @@ function fixture(name) {
     ['messages/m/x-extra', Buffer.from([0xfe, 0])], ['x-extra', 'root extension\n']
   ]);
   directory(root, 'source');
-  directory(directory(root, 'messages'), 'm');
+  const messages = directory(root, 'messages');
+  directory(messages, 'm');
+  if (alternate) {
+    directory(messages, branch);
+    files.set('nodes', '2\n');
+    files.set(`messages/${branch}/body`, body);
+    files.set(`messages/${branch}/meta`, 'message 1\nrole other\nprevious -\nnext -\nparent m\n' +
+      `exchange -\nprevious-exchange -\nnext-exchange -\nstate unknown\nbytes ${body.length}\nsha256 ${bodyHash}\n`);
+    files.set(`messages/${branch}/x-${'a'.repeat(62)}`, 'long USTAR name\n');
+  }
+  mutate(files);
   const hash = createHash('sha256');
   let size = 0;
   for (const name of [...files.keys()].sort()) {
@@ -108,6 +120,49 @@ function concurrent(source, store) {
     child.on('error', reject);
     child.on('close', status => resolve([status, output.trim()]));
   });
+}
+
+function tarMember(name, body, type = '0') {
+  const header = Buffer.alloc(512);
+  const split = name.length <= 100 ? -1 : name.lastIndexOf('/');
+  const short = name.slice(split + 1);
+  header.write(short, 0, 'ascii');
+  if (split >= 0) header.write(name.slice(0, split), 345, 'ascii');
+  header.write('0000600\0', 100, 'ascii');
+  header.write(body.length.toString(8).padStart(11, '0') + '\0', 124, 'ascii');
+  header.fill(32, 148, 156);
+  header.write(type, 156, 'ascii');
+  header.write('ustar\x0000', 257, 'ascii');
+  const checksum = header.reduce((sum, byte) => sum + byte, 0);
+  header.write(checksum.toString(8).padStart(6, '0') + '\0 ', 148, 'ascii');
+  return Buffer.concat([header, body, Buffer.alloc((512 - body.length % 512) % 512)]);
+}
+
+function tarSnapshot(root) {
+  const members = [];
+  function visit(relative) {
+    for (const component of list(path.join(root, relative))) {
+      const name = relative + component;
+      const source = path.join(root, name);
+      if (lstatSync(source).isDirectory()) {
+        members.push(tarMember(name + '/', Buffer.alloc(0), '5'));
+        visit(name + '/');
+      } else members.push(tarMember(name, readFileSync(source)));
+    }
+  }
+  visit('');
+  members.push(Buffer.alloc(1024));
+  return Buffer.concat(members);
+}
+
+function checkArchive(bytes, store, result, { budget = bytes.length, finish = true } = {}) {
+  const arguments_ = ['--archive', store, String(budget)];
+  if (!finish) arguments_.push('refuse-finish');
+  const run = spawnSync(probe, arguments_, { input: bytes, encoding: 'utf8', timeout: 30_000 });
+  if (run.error && run.error.code !== 'EPIPE') throw run.error;
+  assert.equal(run.status, result ? 1 : 0, run.stderr);
+  assert.equal(run.stdout.trim(), String(result));
+  cases++;
 }
 
 try {
@@ -184,6 +239,51 @@ try {
     compareTree(admitted, path.join(full, admittedDigest));
     console.log(`PASS actual admitted fixture copy and publication ${admittedDigest}`);
   }
+  const stagedCases = cases;
+  const archive = fixture('archive', { alternate: true });
+  const tar = tarSnapshot(archive.root);
+  const archiveStore = directory(scratch, 'archives');
+  const published = path.join(archiveStore, archive.digest);
+  checkArchive(tar, archiveStore, 0);
+  compareTree(archive.root, published);
+  checkArchive(tar, archiveStore, exists);
+  chmodSync(path.join(published, 'x-extra'), 0o600);
+  write(published, 'x-extra', 'existing bytes');
+  chmodSync(path.join(published, 'x-extra'), 0o400);
+  checkArchive(tar, archiveStore, refused);
+  assert.equal(readFileSync(path.join(published, 'x-extra'), 'utf8'), 'existing bytes');
+  assert.deepEqual(list(archiveStore), [archive.digest]);
+
+  const rejected = directory(scratch, 'rejected-archives');
+  checkArchive(tar, rejected, overBudget, { budget: tar.length - 1 });
+  checkArchive(tar, rejected, ioFailure, { finish: false });
+  checkArchive(tar.subarray(0, tar.length - 512), rejected, refused);
+  checkArchive(Buffer.concat([tar, Buffer.from([1])]), rejected, refused);
+  checkArchive(Buffer.concat([tar, tar]), rejected, refused);
+  checkArchive(Buffer.concat([tarMember('../format', Buffer.from('x')), tar]), rejected, refused);
+  checkArchive(Buffer.concat([tarMember('/format', Buffer.from('x')), tar]), rejected, refused);
+  checkArchive(Buffer.concat([tarMember('format', Buffer.alloc(0), '2'), tar]), rejected, refused);
+  checkArchive(Buffer.concat([tarMember('format', Buffer.from('x')), tar]), rejected, refused);
+  const damaged = Buffer.from(tar);
+  damaged[511] ^= 1;
+  checkArchive(damaged, rejected, refused);
+  const badPadding = Buffer.from(tar);
+  badPadding[512 + 11] = 1;
+  checkArchive(badPadding, rejected, refused);
+  checkArchive(tarSnapshot(altered.root), rejected, refused);
+
+  const prove = (name, mutate) => {
+    const invalid = fixture(name, { alternate: true, mutate });
+    checkArchive(tarSnapshot(invalid.root), rejected, refused);
+  };
+  const branchMeta = `messages/${branch}/meta`;
+  prove('archive-lie-about-body', files => files.set(`messages/${branch}/body`, Buffer.alloc(5)));
+  prove('archive-lie-about-count', files => files.set('nodes', '1\n'));
+  prove('archive-cycle', files => files.set(branchMeta, files.get(branchMeta).replace('parent m\n', `parent ${branch}\n`)));
+  prove('archive-wrong-exchange', files => files.set('messages/m/meta', files.get('messages/m/meta').replace('exchange m\n', `exchange ${branch}\n`)));
+  prove('archive-wrong-order', files => files.set('messages/m/meta', files.get('messages/m/meta').replace('previous -\n', `previous ${branch}\n`)));
+  assert.deepEqual(list(rejected), []);
+  console.log(`PASS streamed USTAR intake and semantic refusal cases (${cases - stagedCases})`);
 } finally {
   rmSync(scratch, { recursive: true, force: true });
 }

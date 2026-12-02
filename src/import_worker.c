@@ -6,7 +6,7 @@
 #include <stdlib.h>
 
 enum { IMPORT_WORKER_PATH_BYTES ← 4096 };
-typedef enum { WORK_STARTUP, WORK_OPEN, WORK_AVAILABLE, WORK_MOVE, WORK_LIVE } WorkKind;
+typedef enum { WORK_STARTUP, WORK_OPEN, WORK_AVAILABLE, WORK_PREVIOUS_CHOICE, WORK_NEXT_CHOICE, WORK_MOVE, WORK_LIVE } WorkKind;
 typedef struct {
     WorkKind kind;
     ImportedViewAction action;
@@ -54,7 +54,11 @@ static ImportReadingResult open_store(const char *path, int *opened) {
     return result;
 }
 
-static ImportReadingResult one_available_snapshot(const char *path, char *digest) {
+/* Keep only the requested neighbor and the two extremes. Publishing another
+   immutable snapshot between taps cannot give an existing button a different
+   identity. The chosen directory is reopened and checked before it is read. */
+static ImportReadingResult available_choice(const char *path, const ImportRequest *request,
+                                             ImportWorkerResult *report) {
     int store;
     ImportReadingResult opened ← open_store(path, &store);
     if (opened != IMPORT_READING_OK) return opened;
@@ -63,6 +67,8 @@ static ImportReadingResult one_available_snapshot(const char *path, char *digest
         close(store);
         return IMPORT_READING_IO;
     }
+    char first[65] ← {0}, last[65] ← {0};
+    int previous ← request->kind == WORK_PREVIOUS_CHOICE;
     ImportReadingResult result ← IMPORT_READING_END;
     for (;;) {
         errno ← 0;
@@ -71,19 +77,22 @@ static ImportReadingResult one_available_snapshot(const char *path, char *digest
             if (errno != 0) result ← IMPORT_READING_IO;
             break;
         }
-        if (!imported_snapshot_digest(entry->d_name)) continue;
-        if (result == IMPORT_READING_OK) { result ← IMPORT_READING_INVALID; break; }
-        int snapshot;
-        result ← reading_file_result(open_imported_snapshot(store, entry->d_name, &snapshot));
-        if (result != IMPORT_READING_OK) break;
-        ImportedReading reading;
-        result ← imported_reading_open(snapshot, entry->d_name, &reading);
-        if (close(snapshot) < 0 && result == IMPORT_READING_OK) result ← IMPORT_READING_IO;
-        if (result != IMPORT_READING_OK) break;
-        strcpy(digest, entry->d_name);
+        const char *name ← entry->d_name;
+        if (!imported_snapshot_digest(name)) continue;
+        if (!*first || strcmp(name, first) < 0) strcpy(first, name);
+        if (strcmp(name, last) > 0) strcpy(last, name);
+        int order ← strcmp(name, request->digest);
+        if (previous ? order >= 0 : order <= 0) continue;
+        if (!report->digest[0] || (previous ? strcmp(name, report->digest) > 0 : strcmp(name, report->digest) < 0))
+            strcpy(report->digest, name);
+        result ← IMPORT_READING_OK;
     }
     if (closedir(directory) < 0) result ← IMPORT_READING_IO;
-    if (result != IMPORT_READING_OK) digest[0] ← 0;
+    if (result == IMPORT_READING_OK) {
+        report->previous_choice ← strcmp(report->digest, first) > 0;
+        report->next_choice ← strcmp(report->digest, last) < 0;
+        report->choice ← request->kind != WORK_AVAILABLE || report->previous_choice || report->next_choice;
+    }
     return result;
 }
 
@@ -117,18 +126,50 @@ static void startup_request(const ImportWorker *worker, ImportRoute *stored, Imp
     }
 }
 
+/* The active route is the authoritative checkpoint until the reader leaves
+   it. Save its displayed cursor before publishing another route. Both files
+   use atomic replacement, so an interrupted switch can be retried. */
+static ImportReadingResult switch_route(const char *directory, ImportRoute *stored, const ImportRoute *next,
+                                        const ImportedReadingCursor *leaving) {
+    if (leaving && strcmp(leaving->snapshot, next->digest)) {
+        ImportReadingResult result ← save_import_position(directory, leaving);
+        if (result != IMPORT_READING_OK) return result;
+    }
+    ImportReadingResult result ← save_import_route(directory, next);
+    if (result == IMPORT_READING_OK) *stored ← *next;
+    return result;
+}
+
 static void open_request(const ImportWorker *worker, const ImportRequest *request,
-                          ImportRoute *stored, ImportWorkerResult *report) {
+                          ImportRoute *stored, const ImportedReadingCursor *leaving, ImportWorkerResult *report) {
     ImportRoute selected ← { .mode ← IMPORT_ROUTE_IMPORTED };
-    if (request->kind == WORK_AVAILABLE) {
-        report->result ← one_available_snapshot(worker->store_directory, selected.digest);
+    if (request->kind == WORK_OPEN) strcpy(selected.digest, request->digest);
+    else {
+        report->result ← available_choice(worker->store_directory, request, report);
         if (report->result != IMPORT_READING_OK) return;
-    } else strcpy(selected.digest, request->digest);
-    ImportReadingResult read ← read_view(worker, selected.digest, IMPORT_VIEW_FIRST, NULL, &report->view);
-    if (read != IMPORT_READING_OK && read != IMPORT_READING_END) { report->result ← read; return; }
-    report->result ← save_import_route(worker->state_directory, &selected);
+        strcpy(selected.digest, report->digest);
+    }
+    if (report->choice) {
+        report->result ← read_view(worker, selected.digest, IMPORT_VIEW_FIRST, NULL, &report->view);
+        return;
+    }
+    if (leaving && !strcmp(leaving->snapshot, selected.digest)) {
+        selected.has_cursor ← 1;
+        selected.cursor ← *leaving;
+    } else {
+        ImportRoute position;
+        ImportReadingResult found ← load_import_position(worker->state_directory, selected.digest, &position);
+        if (found == IMPORT_READING_OK) selected ← position;
+        else if (found != IMPORT_READING_END) { report->result ← found; return; }
+    }
+    ImportReadingResult read ← read_view(worker, selected.digest, selected.has_cursor ? IMPORT_VIEW_RESTORE : IMPORT_VIEW_FIRST,
+                                         selected.has_cursor ? &selected.cursor : NULL, &report->view);
+    if (read != IMPORT_READING_OK && (selected.has_cursor || read != IMPORT_READING_END)) {
+        report->result ← read;
+        return;
+    }
+    report->result ← switch_route(worker->state_directory, stored, &selected, leaving);
     if (report->result != IMPORT_READING_OK) return;
-    *stored ← selected;
     report->mode ← IMPORT_ROUTE_IMPORTED;
     report->result ← read;
     report->has_view ← read == IMPORT_READING_OK;
@@ -149,14 +190,15 @@ static void run_request(const ImportWorker *worker, const ImportRequest *request
         return;
     }
     report->keep_view ← report->mode == IMPORT_ROUTE_IMPORTED;
-    if (request->kind == WORK_OPEN || request->kind == WORK_AVAILABLE) {
-        open_request(worker, request, stored, report);
+    const ImportedReadingCursor *leaving ← request->from.snapshot[0] ? &request->from
+        : report->keep_view && stored->has_cursor ? &stored->cursor : NULL;
+    if (request->kind != WORK_LIVE) {
+        open_request(worker, request, stored, leaving, report);
         return;
     }
     ImportRoute live ← { .mode ← IMPORT_ROUTE_LIVE };
-    report->result ← save_import_route(worker->state_directory, &live);
+    report->result ← switch_route(worker->state_directory, stored, &live, leaving);
     if (report->result == IMPORT_READING_OK) {
-        *stored ← live;
         report->mode ← IMPORT_ROUTE_LIVE;
         report->keep_view ← 0;
     }
@@ -247,8 +289,8 @@ static uint64_t queue_request(ImportWorker *worker, ImportRequest request) {
         && (request.kind != WORK_MOVE || worker->has_accepted)) {
         generation ← ++worker->generation;
         request.generation ← generation;
-        if (request.kind == WORK_MOVE) request.from ← worker->accepted;
-        else worker->transition ← 1;
+        if (worker->has_accepted) request.from ← worker->accepted;
+        if (request.kind != WORK_MOVE) worker->transition ← 1;
         worker->request ← request;
         worker->pending ← 1;
         worker->ready ← 0;
@@ -270,6 +312,13 @@ uint64_t import_worker_open_available(ImportWorker *worker) {
     return worker ? queue_request(worker, (ImportRequest){ .kind ← WORK_AVAILABLE }) : 0;
 }
 
+uint64_t import_worker_browse(ImportWorker *worker, const char *after_or_before, int previous) {
+    if (!worker || !imported_snapshot_digest(after_or_before)) return 0;
+    ImportRequest request ← { .kind ← previous ? WORK_PREVIOUS_CHOICE : WORK_NEXT_CHOICE };
+    strcpy(request.digest, after_or_before);
+    return queue_request(worker, request);
+}
+
 uint64_t import_worker_move(ImportWorker *worker, ImportedViewAction action) {
     if (!worker || action < IMPORT_VIEW_PREVIOUS_PAGE || action > IMPORT_VIEW_NEXT_EXCHANGE) return 0;
     return queue_request(worker, (ImportRequest){ .kind ← WORK_MOVE, .action ← action });
@@ -286,7 +335,7 @@ int poll_import_worker(ImportWorker *worker, ImportWorkerResult *result) {
     if (ready) {
         *result ← worker->report;
         worker->ready ← 0;
-        worker->can_accept ← result->mode == IMPORT_ROUTE_IMPORTED && (result->has_view
+        worker->can_accept ← !result->choice && result->mode == IMPORT_ROUTE_IMPORTED && (result->has_view
             || (result->result == IMPORT_READING_END && !result->keep_view));
     }
     pthread_mutex_unlock(&worker->lock);

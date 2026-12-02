@@ -14,6 +14,6 @@ var repository = $(realpath "$directory/..")
 "$compiler" "-B$support/" -std=c11 -O2 -D_FILE_OFFSET_BITS=64 -Wall -Wextra -Werror \
   "-I$repository/src" "-I$prefix/include" @options \
   "$repository/src/import_snapshot.c" "$repository/src/import_publish.c" \
-  "$repository/src/import_ingress.c" "$repository/tests/import_ingress.c" \
+  "$repository/src/import_navigation.c" "$repository/src/import_ingress.c" "$repository/tests/import_ingress.c" \
   "$prefix/lib/libcrypto.a" -lpthread -ldl -o "$output"
 sha256sum "$output"

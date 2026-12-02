@@ -17,6 +17,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <jni.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,6 +47,12 @@ typedef struct {
     jobject composer;
     jobject composer_manager, composer_layout;
     jobject native_panel, native_listener, native_status, native_prompt, native_response, native_range, native_send;
+    jobject choice_panel, choice_text, choice_buttons[3];
+    jobject archive_button, archive_status;
+    jint archive_request;
+    int archive_ready, archive_display_state;
+    char archive_notice[128], archive_displayed[128];
+    char choice_digest[65];
     jobject native_page_buttons[FC_PAGE_BUTTONS];
     jobject native_history_buttons[3];
     jobject native_context[FC_CONTEXT_TURNS][3], native_scroll;
@@ -57,7 +64,7 @@ typedef struct {
     ImportedPanel *imported_panel;
     ImportedView imported_view;
     uint64_t import_requested, import_display_pending;
-    int imported_attached, import_has_view, import_busy, route_transition, backgrounded;
+    int imported_attached, import_has_view, import_busy, route_transition, browsing_choices, backgrounded;
     int policy_owned;
     char import_notice[144];
     char acceptance_store[80], acceptance_fixture[8];
@@ -96,7 +103,8 @@ typedef struct {
     char message[160], page_notice[80];
 } Presentation;
 enum { UI_PREVIOUS_TURN ← 101, UI_NEXT_TURN, UI_LATEST_TURN, UI_SETUP,
-       UI_SEND, UI_SAVE, UI_CLOSE, UI_IMPORT_OPEN, UI_PAGE_FIRST ← 201, UI_CONTEXT_FIRST ← 301 };
+       UI_SEND, UI_SAVE, UI_CLOSE, UI_IMPORT_OPEN, UI_IMPORT_PREVIOUS, UI_IMPORT_SELECT, UI_IMPORT_NEXT,
+       UI_ARCHIVE_PICK, UI_PAGE_FIRST ← 201, UI_CONTEXT_FIRST ← 301 };
 
 static void show_settings(Presentation *);
 static void save_settings(Presentation *);
@@ -110,7 +118,10 @@ static void imported_panel_destroy(JNIEnv *, ImportedPanel *);
 static void present_imported(Presentation *);
 static void detach_imported(Presentation *);
 static void poll_imported(Presentation *);
-static void open_available_import(Presentation *);
+static void poll_archive(Presentation *);
+static void archive_picker_action(Presentation *);
+static void forget_archive_activity(Presentation *);
+static void choose_import(Presentation *, jint);
 static void leave_imported(Presentation *);
 static int dispatch_imported(Presentation *, JNIEnv *, jint);
 
@@ -882,6 +893,7 @@ static int on_tick(int descriptor, int events, void *context) {
     Presentation *presentation ← context;
     uint64_t ticks;
     if (read(descriptor, &ticks, sizeof(ticks)) != sizeof(ticks)) return 1;
+    poll_archive(presentation);
     poll_imported(presentation);
     if (!live_enabled(presentation)) return 1;
     if (presentation->acceptance_pending && presentation->composer_attached) {
@@ -1055,6 +1067,7 @@ static void *save_draft(ANativeActivity *activity, size_t *size) {
 }
 static void destroyed(ANativeActivity *activity) {
     Presentation *presentation ← activity->instance;
+    forget_archive_activity(presentation);
     detach_settings(presentation);
     detach_composer(presentation);
     detach_imported(presentation);
@@ -1136,6 +1149,7 @@ static Result configure_legacy_transport(Presentation *presentation) {
 #include "provider_setup.inc"
 #include "material_panel.inc"
 #include "imported_panel.inc"
+#include "import_document.inc"
 static int acceptance_intent(Presentation *presentation, char *store, size_t capacity, char *fixture) {
     JNIEnv *environment ← presentation->activity->env;
     if ((*environment)->PushLocalFrame(environment, 12) < 0) return -1;
@@ -1209,18 +1223,28 @@ static void present_imported(Presentation *p) {
         (unsigned long long)view->cursor.offset, view->page.length, view->page.has_invalid_utf8 || view->page.has_nul);
 }
 
-static void open_available_import(Presentation *p) {
-    if (!live_enabled(p) || p->acceptance || !p->import_worker || p->settings_visible) return;
+static void choose_import(Presentation *p, jint action) {
+    if (!live_enabled(p) || p->acceptance || !p->import_worker || p->settings_visible || p->browsing_choices) return;
+    if (action == UI_IMPORT_OPEN && p->choice_digest[0]) {
+        material_show_choice(p, NULL);
+        return;
+    }
     if (p->running || p->network.active || p->network.pending || p->conversation.phase == CANCEL_PENDING) {
         report_problem(p, "Wait for the live request to finish before opening an import");
         return;
     }
-    persist_draft(p);
-    uint64_t generation ← import_worker_open_available(p->import_worker);
+    int browse ← action == UI_IMPORT_PREVIOUS || action == UI_IMPORT_NEXT;
+    if (!browse) persist_draft(p);
+    uint64_t generation;
+    if (action == UI_IMPORT_OPEN) generation ← import_worker_open_available(p->import_worker);
+    else if (!p->choice_digest[0]) return;
+    else if (action == UI_IMPORT_SELECT) generation ← import_worker_open(p->import_worker, p->choice_digest);
+    else generation ← import_worker_browse(p->import_worker, p->choice_digest, action == UI_IMPORT_PREVIOUS);
     if (!generation) return;
     p->import_requested ← generation;
-    p->route_transition ← 1;
-    snprintf(p->message, sizeof(p->message), "Opening imported conversation");
+    p->browsing_choices ← browse;
+    p->route_transition ← !browse;
+    if (!browse) snprintf(p->message, sizeof(p->message), "Opening imported conversation");
 }
 
 static void leave_imported(Presentation *p) {
@@ -1321,6 +1345,14 @@ static void poll_imported(Presentation *p) {
     ImportWorkerResult result;
     if (poll_import_worker(p->import_worker, &result) && result.generation == p->import_requested) {
         p->import_busy ← 0;
+        if (p->browsing_choices || result.choice) {
+            p->browsing_choices ← 0;
+            p->route_transition ← 0;
+            material_show_choice(p, result.choice ? &result : NULL);
+            if (!result.choice) report_problem(p, "Imported conversations could not be listed. Open the list again.");
+            else if (!p->running) p->message[0] ← 0;
+            return;
+        }
         if (p->route_transition) {
             int changed ← p->mode == UI_LIVE
                 ? result.mode == IMPORT_ROUTE_IMPORTED && (result.result == IMPORT_READING_OK || result.result == IMPORT_READING_END)
@@ -1334,7 +1366,11 @@ static void poll_imported(Presentation *p) {
             }
             p->route_transition ← 0;
             if (p->mode == UI_LIVE) {
-                report_problem(p, "Open one admitted import at a time. Check the private import store.");
+                material_show_choice(p, NULL);
+                const char *notice ← result.result == IMPORT_READING_END ? "No imported conversations are available."
+                    : result.result == IMPORT_READING_IO ? "FastChat could not read or save the private import state."
+                    : "The private import data could not be verified.";
+                report_problem(p, notice);
                 return;
             }
             snprintf(p->import_notice, sizeof(p->import_notice), "Live mode could not be saved");
@@ -1425,6 +1461,7 @@ void ANativeActivity_onCreate(ANativeActivity *activity, void *saved, size_t sav
         }
     }
     if (p->acceptance || FC_CANVAS_REFERENCE) { begin_live(p); return; }
+    if (p->timer >= 0) setup_archive_picker(p);
     char state_path[4096], store_path[4096];
     int state_length ← snprintf(state_path, sizeof(state_path), "%s/imported-reading", activity->internalDataPath);
     int store_length ← snprintf(store_path, sizeof(store_path), "%s/imported-snapshots", activity->internalDataPath);

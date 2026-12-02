@@ -21,6 +21,7 @@ typedef struct {
     char component[IMPORT_COMPONENT_CAPACITY], previous[IMPORT_COMPONENT_CAPACITY], next[IMPORT_COMPONENT_CAPACITY];
     char parent[IMPORT_COMPONENT_CAPACITY], exchange[IMPORT_COMPONENT_CAPACITY];
     char previous_exchange[IMPORT_COMPONENT_CAPACITY], next_exchange[IMPORT_COMPONENT_CAPACITY];
+    char body_digest[IMPORT_COMPONENT_CAPACITY];
     ImportedRole role;
     ImportedBodyState state;
     uint64_t extent;

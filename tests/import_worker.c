@@ -52,6 +52,87 @@ static void make_path(char *out, size_t capacity, const char *parent, const char
     assert(length > 0 && (size_t)length < capacity);
 }
 
+/* A digest-shaped name can appear without a readable snapshot. Browsing it
+   must leave the live route untouched and allow the next choice. */
+static void unavailable_middle(const char *directory, const char *store) {
+    assert(mkdir(store, 0700) == 0);
+    int parent ← open(store, O_RDONLY | O_DIRECTORY);
+    assert(parent >= 0);
+    char digests[3][65];
+    for (unsigned i ← 0; i < 3; i++) {
+        memset(digests[i], '1' + i, 64);
+        digests[i][64] ← 0;
+        assert(symlinkat("unavailable", parent, digests[i]) == 0);
+    }
+    ImportWorker *worker ← start_import_worker(directory, store);
+    assert(worker && wait_result(worker, 1).mode == IMPORT_ROUTE_LIVE);
+    ImportWorkerResult report ← wait_result(worker, import_worker_browse(worker, digests[0], 0));
+    assert(report.mode == IMPORT_ROUTE_LIVE && report.choice && !strcmp(report.digest, digests[1]));
+    assert(report.result == IMPORT_READING_INVALID && report.previous_choice && report.next_choice);
+    assert(!accept_import_worker(worker, report.generation));
+    report ← wait_result(worker, import_worker_open(worker, digests[1]));
+    assert(report.mode == IMPORT_ROUTE_LIVE && !report.has_view && report.result == IMPORT_READING_INVALID);
+    report ← wait_result(worker, import_worker_browse(worker, digests[1], 0));
+    assert(report.choice && !strcmp(report.digest, digests[2]) && report.previous_choice && !report.next_choice);
+    ImportRoute stored;
+    assert(load_import_route(directory, &stored) == IMPORT_READING_OK && stored.mode == IMPORT_ROUTE_LIVE);
+    stop_import_worker(worker);
+    for (unsigned i ← 0; i < 3; i++) assert(unlinkat(parent, digests[i], 0) == 0);
+    assert(close(parent) == 0 && rmdir(store) == 0);
+}
+
+/* Simulate an upgrade with only the legacy active A route, before startup's
+   displayed page has been acknowledged. B must not consume A's cursor. */
+static void switch_positions(ImportWorker *worker, const char *directory, const char *a, const char *b) {
+    ImportRoute position_a, position_b, active;
+    assert(load_import_position(directory, a, &position_a) == IMPORT_READING_END);
+    assert(load_import_position(directory, b, &position_b) == IMPORT_READING_END);
+    char pending_name[80], pending[4096];
+    snprintf(pending_name, sizeof(pending_name), ".%s.pending", a);
+    make_path(pending, sizeof(pending), directory, pending_name);
+    assert(mkfifo(pending, 0600) == 0);
+    ImportWorkerResult report ← wait_result(worker, import_worker_open(worker, b));
+    assert(report.result == IMPORT_READING_IO && report.keep_view);
+    assert(load_import_route(directory, &active) == IMPORT_READING_OK && !strcmp(active.digest, a));
+    assert(unlink(pending) == 0);
+    report ← wait_result(worker, import_worker_open(worker, b));
+    selected(report, "lead", 0);
+    assert(!strcmp(report.digest, b));
+    assert(accept_import_worker(worker, report.generation));
+    report ← wait_result(worker, import_worker_move(worker, IMPORT_VIEW_NEXT_EXCHANGE));
+    selected(report, "first-prompt", 0);
+    assert(accept_import_worker(worker, report.generation));
+    report ← wait_result(worker, import_worker_move(worker, IMPORT_VIEW_NEXT_MESSAGE));
+    selected(report, "question", 0);
+    uint64_t unaccepted ← report.generation;
+    report ← wait_result(worker, import_worker_open(worker, a));
+    assert(!accept_import_worker(worker, unaccepted));
+    selected(report, "reply-long", IMPORT_PAGE_STRIDE);
+    assert(!strcmp(report.digest, a));
+    assert(load_import_position(directory, a, &position_a) == IMPORT_READING_OK);
+    assert(load_import_position(directory, b, &position_b) == IMPORT_READING_OK);
+    assert(!strcmp(position_b.cursor.message, "first-prompt"));
+    unsigned char wrong[IMPORT_CURSOR_BYTES];
+    size_t size;
+    assert(encode_imported_cursor(&position_a.cursor, wrong, sizeof(wrong), &size));
+    assert(private_file_write(directory, b, wrong, size) == FC_OK);
+    report ← wait_result(worker, import_worker_open(worker, b));
+    assert(report.result == IMPORT_READING_INVALID && report.keep_view);
+    assert(load_import_route(directory, &active) == IMPORT_READING_OK && same_import_route(&active, &position_a));
+    ImportedReadingCursor out_of_range ← position_b.cursor;
+    out_of_range.offset ← IMPORT_PAGE_STRIDE;
+    assert(save_import_position(directory, &out_of_range) == IMPORT_READING_OK);
+    report ← wait_result(worker, import_worker_open(worker, b));
+    assert(report.result == IMPORT_READING_INVALID && report.keep_view);
+    assert(load_import_route(directory, &active) == IMPORT_READING_OK && same_import_route(&active, &position_a));
+    assert(save_import_position(directory, &position_b.cursor) == IMPORT_READING_OK);
+    report ← wait_result(worker, import_worker_open(worker, b));
+    selected(report, "first-prompt", 0);
+    report ← wait_result(worker, import_worker_open(worker, a));
+    selected(report, "reply-long", IMPORT_PAGE_STRIDE);
+    puts("PASS legacy cursor, A/B/A restore, unaccepted move, failed checkpoint, foreign and out-of-range cursor");
+}
+
 int main(int argc, char **argv) {
     if (argc != 5) {
         fputs("usage: import-worker-test TWO-STORE ONE-STORE ADMITTED-DIGEST SCRATCH\n", stderr);
@@ -77,11 +158,30 @@ int main(int argc, char **argv) {
     assert(lstat(route_path, &state) < 0);
     stop_import_worker(worker);
 
+    unavailable_middle(directory, missing);
     worker ← start_import_worker(directory, argv[1]);
     assert(worker && wait_result(worker, 1).mode == IMPORT_ROUTE_LIVE);
     report ← wait_result(worker, import_worker_open_available(worker));
-    assert(report.mode == IMPORT_ROUTE_LIVE && report.result == IMPORT_READING_INVALID);
+    assert(report.mode == IMPORT_ROUTE_LIVE && report.choice && report.result == IMPORT_READING_OK);
+    assert(!report.previous_choice && report.next_choice);
+    assert(!report.has_view && !accept_import_worker(worker, report.generation));
+    char first[65], second[65];
+    strcpy(first, report.digest);
+    assert(!import_worker_browse(worker, "../", 0));
+    report ← wait_result(worker, import_worker_browse(worker, first, 0));
+    assert(report.mode == IMPORT_ROUTE_LIVE && report.choice && report.result == IMPORT_READING_OK);
+    assert(report.previous_choice && !report.next_choice && strcmp(first, report.digest) < 0);
+    strcpy(second, report.digest);
+    assert(!strcmp(digest, first) || !strcmp(digest, second));
+    report ← wait_result(worker, import_worker_browse(worker, second, 1));
+    assert(report.choice && !strcmp(first, report.digest));
     assert(lstat(route_path, &state) < 0);
+    report ← wait_result(worker, import_worker_open(worker, first));
+    selected(report, "lead", 0);
+    assert(!strcmp(report.digest, first));
+    report ← wait_result(worker, import_worker_open(worker, second));
+    selected(report, "lead", 0);
+    assert(!strcmp(report.digest, second));
     report ← wait_result(worker, import_worker_open(worker, digest));
     selected(report, "lead", 0);
     ImportRoute persisted;
@@ -117,6 +217,13 @@ int main(int argc, char **argv) {
     assert(worker);
     report ← wait_result(worker, 1);
     selected(report, "reply-long", IMPORT_PAGE_STRIDE);
+    const char *other ← strcmp(first, digest) ? first : second;
+    switch_positions(worker, directory, digest, other);
+    stop_import_worker(worker);
+    worker ← start_import_worker(directory, argv[1]);
+    assert(worker);
+    report ← wait_result(worker, 1);
+    selected(report, "reply-long", IMPORT_PAGE_STRIDE);
     assert(accept_import_worker(worker, report.generation));
     wait_saved(worker, report.generation);
     assert(mkfifo(pending, 0600) == 0);
@@ -129,12 +236,12 @@ int main(int argc, char **argv) {
     assert(report.mode == IMPORT_ROUTE_LIVE && report.result == IMPORT_READING_OK);
     assert(load_import_route(directory, &persisted) == IMPORT_READING_OK && persisted.mode == IMPORT_ROUTE_LIVE);
     stop_import_worker(worker);
-    puts("PASS route authority, ambiguous/missing store, accepted generation, async drain, restore and explicit atomic live");
+    puts("PASS route authority, preview-only selection across snapshots, missing store, accepted generation, async drain, restore and explicit atomic live");
 
     worker ← start_import_worker(directory, argv[2]);
     assert(worker && wait_result(worker, 1).mode == IMPORT_ROUTE_LIVE);
     report ← wait_result(worker, import_worker_open_available(worker));
-    selected(report, "lead", 0);
+    selected(report, "reply-long", IMPORT_PAGE_STRIDE);
     assert(!strcmp(report.digest, digest));
     stop_import_worker(worker);
     assert(private_file_write(directory, "imported-route", NULL, 0) == FC_OK);
@@ -147,6 +254,8 @@ int main(int argc, char **argv) {
     report ← wait_result(worker, import_worker_live(worker));
     assert(report.mode == IMPORT_ROUTE_LIVE && report.result == IMPORT_READING_OK);
     stop_import_worker(worker);
+    int parent ← open(directory, O_RDONLY | O_DIRECTORY);
+    assert(parent >= 0 && unlinkat(parent, first, 0) == 0 && unlinkat(parent, second, 0) == 0 && close(parent) == 0);
     assert(unlink(route_path) == 0 && rmdir(directory) == 0 && rmdir(root) == 0);
     puts("PASS unique available snapshot and malformed startup stays in explicit recovery");
     return 0;

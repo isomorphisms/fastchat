@@ -14,5 +14,9 @@ typedef struct {
    present invalid record leaves the route in recovery. */
 ImportReadingResult load_import_route(const char *directory, ImportRoute *route);
 ImportReadingResult save_import_route(const char *directory, const ImportRoute *route);
+/* Inactive snapshot positions use the existing cursor grammar and their
+   digest as the private state filename. A missing position returns END. */
+ImportReadingResult load_import_position(const char *directory, const char *digest, ImportRoute *position);
+ImportReadingResult save_import_position(const char *directory, const ImportedReadingCursor *cursor);
 int same_import_route(const ImportRoute *left, const ImportRoute *right);
 #endif
