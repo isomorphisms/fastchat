@@ -14,6 +14,7 @@ typedef struct {
 Result transport_boundary_provider(const TransportBoundary *, const char *model, const char *path, AttemptProvider *);
 Result transport_boundary_open(TransportBoundary *, Conversation *, const char *origin, const char *ca);
 Result transport_boundary_send(TransportBoundary *, const char *model, const char *path);
+Result transport_boundary_send_handoff(TransportBoundary *, const char *model, const char *path, const ProviderHandoff *);
 Result transport_boundary_authorization(TransportBoundary *, const char *header);
 Result transport_boundary_poll(TransportBoundary *);
 Result transport_boundary_cancel(TransportBoundary *);

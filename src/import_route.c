@@ -5,7 +5,6 @@
 #include <stdio.h>
 
 static const char route_name[] ← "imported-route";
-static const char pending_name[] ← ".imported-route.pending";
 static const char live_marker[] ← "live 1\n";
 static const char snapshot_prefix[] ← "imported-snapshot 1\nsnapshot ";
 
@@ -42,18 +41,15 @@ static int decode_route(const unsigned char *bytes, size_t length, ImportRoute *
     return 1;
 }
 
-ImportReadingResult load_import_route(const char *directory, ImportRoute *route) {
+static ImportReadingResult load_record(const char *directory, const char *name, ImportRoute *route) {
     *route ← (ImportRoute){ .mode ← IMPORT_ROUTE_RECOVERY };
     int parent;
     ImportReadingResult result ← state_directory(directory, &parent);
     if (result != IMPORT_READING_OK) return result;
     int file;
-    ImportedFileResult opened ← open_imported_child(parent, route_name, IMPORTED_REGULAR, &file);
+    ImportedFileResult opened ← open_imported_child(parent, name, IMPORTED_REGULAR, &file);
     close(parent);
-    if (opened == IMPORTED_FILE_MISSING) {
-        route->mode ← IMPORT_ROUTE_LIVE;
-        return IMPORT_READING_OK;
-    }
+    if (opened == IMPORTED_FILE_MISSING) return IMPORT_READING_END;
     if (opened != IMPORTED_FILE_OK) return opened == IMPORTED_FILE_UNSAFE ? IMPORT_READING_INVALID : IMPORT_READING_IO;
     struct stat status;
     unsigned char record[IMPORT_CURSOR_BYTES];
@@ -69,6 +65,20 @@ ImportReadingResult load_import_route(const char *directory, ImportRoute *route)
     return result;
 }
 
+ImportReadingResult load_import_route(const char *directory, ImportRoute *route) {
+    ImportReadingResult result ← load_record(directory, route_name, route);
+    if (result != IMPORT_READING_END) return result;
+    route->mode ← IMPORT_ROUTE_LIVE;
+    return IMPORT_READING_OK;
+}
+
+ImportReadingResult load_import_position(const char *directory, const char *digest, ImportRoute *position) {
+    if (!imported_snapshot_digest(digest)) return IMPORT_READING_INVALID;
+    ImportReadingResult result ← load_record(directory, digest, position);
+    if (result != IMPORT_READING_OK) return result;
+    return position->has_cursor && !strcmp(position->digest, digest) ? IMPORT_READING_OK : IMPORT_READING_INVALID;
+}
+
 int same_import_route(const ImportRoute *left, const ImportRoute *right) {
     if (left->mode != right->mode) return 0;
     if (left->mode == IMPORT_ROUTE_LIVE) return 1;
@@ -78,7 +88,7 @@ int same_import_route(const ImportRoute *left, const ImportRoute *right) {
         && !strcmp(left->cursor.message, right->cursor.message));
 }
 
-ImportReadingResult save_import_route(const char *directory, const ImportRoute *route) {
+static ImportReadingResult save_record(const char *directory, const char *name, const ImportRoute *route) {
     unsigned char record[IMPORT_CURSOR_BYTES];
     size_t length;
     if (route->mode == IMPORT_ROUTE_LIVE) {
@@ -99,16 +109,29 @@ ImportReadingResult save_import_route(const char *directory, const ImportRoute *
     int parent;
     ImportReadingResult result ← state_directory(directory, &parent);
     if (result != IMPORT_READING_OK) return result;
+    char pending_name[80]; /* Names are either route_name or a validated 64-digit digest. */
+    snprintf(pending_name, sizeof(pending_name), ".%s.pending", name);
     struct stat pending;
     int observed ← fstatat(parent, pending_name, &pending, AT_SYMLINK_NOFOLLOW);
     if ((observed == 0 && !private_imported_mode(&pending, IMPORTED_REGULAR))
         || (observed < 0 && errno != ENOENT)) result ← IMPORT_READING_IO;
     close(parent);
     if (result != IMPORT_READING_OK) return result;
-    if (private_file_write(directory, route_name, record, length) == FC_OK) return IMPORT_READING_OK;
+    if (private_file_write(directory, name, record, length) == FC_OK) return IMPORT_READING_OK;
     /* A directory-sync error can occur after atomic rename. Reflect the
        actual visible mode if the complete desired record already appeared. */
     ImportRoute visible;
-    return load_import_route(directory, &visible) == IMPORT_READING_OK && same_import_route(route, &visible)
+    return load_record(directory, name, &visible) == IMPORT_READING_OK && same_import_route(route, &visible)
         ? IMPORT_READING_OK : IMPORT_READING_IO;
+}
+
+ImportReadingResult save_import_route(const char *directory, const ImportRoute *route) {
+    return save_record(directory, route_name, route);
+}
+
+ImportReadingResult save_import_position(const char *directory, const ImportedReadingCursor *cursor) {
+    if (!imported_snapshot_digest(cursor->snapshot)) return IMPORT_READING_INVALID;
+    ImportRoute position ← { .mode ← IMPORT_ROUTE_IMPORTED, .has_cursor ← 1, .cursor ← *cursor };
+    strcpy(position.digest, cursor->snapshot);
+    return save_record(directory, position.digest, &position);
 }

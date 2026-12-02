@@ -1,6 +1,7 @@
 #ifndef FASTCHAT_IMPORT_INGRESS_H
 #define FASTCHAT_IMPORT_INGRESS_H
 #include <stdint.h>
+#include <sys/types.h>
 
 typedef enum {
     IMPORT_INGRESS_OK,
@@ -26,4 +27,19 @@ typedef enum {
 ImportIngressResult ingest_imported_snapshot(int source, int store,
                                              const char *expected_digest,
                                              uint64_t byte_budget);
+
+typedef struct {
+    ssize_t (*read)(void *context, void *bytes, size_t capacity);
+    int (*finish)(void *context);
+    void *context;
+} ImportArchiveSource;
+
+/* Stream one USTAR package containing a directly rooted v1 prepared tree.
+   The byte budget includes headers, padding, and trailer. Read has POSIX
+   read semantics and finish (when supplied) approves real EOF before any
+   publication. Both callbacks execute in the caller's worker. Descriptors
+   and context remain caller-owned. The marker identifies package bytes and
+   confers no authority about the original acquisition or account. */
+ImportIngressResult ingest_imported_archive(const ImportArchiveSource *source,
+                                            int store, uint64_t byte_budget);
 #endif

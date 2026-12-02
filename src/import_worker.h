@@ -8,6 +8,8 @@ typedef struct {
     ImportRouteMode mode;
     ImportReadingResult result;
     char digest[65];
+    /* A choice is a preview only. Opening it is a separate request. */
+    int choice, previous_choice, next_choice;
     int has_view, keep_view;
     ImportedView view;
 } ImportWorkerResult;
@@ -17,6 +19,7 @@ typedef struct {
 ImportWorker *start_import_worker(const char *state_directory, const char *store_directory);
 uint64_t import_worker_open(ImportWorker *worker, const char *admitted_digest);
 uint64_t import_worker_open_available(ImportWorker *worker);
+uint64_t import_worker_browse(ImportWorker *worker, const char *after_or_before, int previous);
 uint64_t import_worker_move(ImportWorker *worker, ImportedViewAction action);
 uint64_t import_worker_live(ImportWorker *worker);
 
