@@ -6,6 +6,8 @@
       <meta-data android:name="android.app.lib_name" android:value="fastchat" />
       <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent-filter>
     </activity>
-    <activity-alias android:name="android.app.NativeActivity" android:targetActivity="org.isomorphisms.fastchat.ArchiveActivity" android:exported="true" />
+    <activity-alias android:name="android.app.NativeActivity" android:targetActivity="org.isomorphisms.fastchat.ArchiveActivity" android:exported="true">
+      <meta-data android:name="android.app.lib_name" android:value="fastchat" />
+    </activity-alias>
   </application>
 </manifest>
