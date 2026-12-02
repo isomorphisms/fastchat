@@ -1,0 +1,28 @@
+module ArchiveActivity
+
+import Backend.DEX.FrameworkClasses
+import System
+
+%default covering
+
+action : FrameworkClass
+action = Subclass "Lorg/isomorphisms/nativeui/Action;" "Ljava/lang/Object;" Nothing
+  [Callback "onClick" "V" ["Landroid/view/View;"]]
+
+activity : FrameworkClass
+activity = Subclass "Lorg/isomorphisms/fastchat/ArchiveActivity;"
+  "Landroid/app/NativeActivity;" Nothing
+  [Callback "onActivityResult" "V" ["I", "I", "Landroid/content/Intent;"]]
+
+main : IO ()
+main = do
+  arguments ← getArgs
+  case arguments of
+    [_, destination] ⇒ do
+      result ← write_framework_classes_implementing
+        [(action, ["Landroid/view/View$OnClickListener;"]), (activity, [])]
+        destination
+      case result of
+        Left problem ⇒ do putStrLn problem; exitFailure
+        Right () ⇒ pure ()
+    _ ⇒ do putStrLn "usage: archive-activity-plan OUTPUT.dex"; exitFailure

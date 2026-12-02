@@ -1,6 +1,7 @@
 #ifndef FASTCHAT_PROVIDER_H
 #define FASTCHAT_PROVIDER_H
 #include "conversation.h"
+#include <sys/types.h>
 enum { FC_PROVIDER_BYTES ← 8192, FC_JSON_TOKENS ← 256 };
 typedef enum { PROVIDER_CHAT_COMPLETIONS, PROVIDER_RESPONSES } ProviderRequestFormat;
 typedef struct {
@@ -27,4 +28,17 @@ Result provider_request_body_for(ProviderRequestFormat, const char *model, const
    Refusal never returns a partial body as a successful request. */
 Result provider_conversation_body_for(ProviderRequestFormat, const char *model, Conversation *,
                                      char *body, size_t capacity, size_t *written);
+/* Borrowed during a synchronous send. The caller captures the owner, identities
+   and original text when it starts assembly, and supplies the saved outgoing
+   text on explicit retry. Authorization and routing remain separate. */
+typedef struct {
+    dev_t journal_device;
+    ino_t journal_inode;
+    uint64_t request, attempt;
+    const char *original, *outgoing;
+    size_t original_length, outgoing_length;
+} ProviderHandoff;
+Result provider_bind_handoff(const Conversation *, ProviderHandoff *);
+Result provider_conversation_body_with_handoff(ProviderRequestFormat, const char *model, Conversation *,
+                                              const ProviderHandoff *, char *, size_t, size_t *);
 #endif

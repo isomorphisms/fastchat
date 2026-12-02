@@ -41,7 +41,8 @@ if (platform !== 'host') {
     setvar openssl_target = 'linux-x86_64'
     setvar processor = 'x86_64'
     setvar platform_link = 'x86_64-linux-android26-clang'
-    test $("$compiler" -dumpmachine) = x86_64-linux-gnu
+    var emulator_machine = $("$compiler" -dumpmachine)
+    test "$emulator_machine" = x86_64-linux-gnu || test "$emulator_machine" = x86_64-pc-linux-gnu
   } else {
     test $("$compiler" -dumpmachine) = arm-linux-gnueabi
   }

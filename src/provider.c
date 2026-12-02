@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 typedef struct { size_t start, end; int parent, kind; } Token;
 typedef struct {
     const unsigned char *bytes;
@@ -383,12 +384,35 @@ static Result begin_context_message(RequestBody *body, const char *role, int *fi
     if (length < 0 || (size_t)length >= sizeof(prefix)) return FC_REJECTED;
     return append_request_bytes(body, prefix, (size_t)length);
 }
-Result provider_conversation_body_for(ProviderRequestFormat format, const char *model, Conversation *conversation,
-                                     char *bytes, size_t capacity, size_t *written) {
+Result provider_bind_handoff(const Conversation *conversation, ProviderHandoff *handoff) {
+    if (!conversation || !handoff || conversation->poisoned || conversation->phase != SUBMITTED) return FC_REJECTED;
+    struct stat identity;
+    if (fstat(conversation->journal, &identity) < 0) return FC_STORAGE_ERROR;
+    *handoff ← (ProviderHandoff){ .journal_device ← identity.st_dev, .journal_inode ← identity.st_ino,
+                                 .request ← conversation->request, .attempt ← conversation->attempt };
+    return FC_OK;
+}
+static Result conversation_body(ProviderRequestFormat format, const char *model, Conversation *conversation,
+                                const ProviderHandoff *handoff, char *bytes, size_t capacity, size_t *written) {
     *written ← 0;
     if (!bytes || !capacity) return FC_REJECTED;
     bytes[0] ← 0;
     if (!conversation || conversation->poisoned || conversation->phase != SUBMITTED) return FC_REJECTED;
+    if (handoff) {
+        ProviderHandoff current;
+        Result bound ← provider_bind_handoff(conversation, &current);
+        if (bound != FC_OK) return bound;
+        if (handoff->journal_device != current.journal_device || handoff->journal_inode != current.journal_inode
+            || handoff->request != conversation->request
+            || handoff->attempt != conversation->attempt || !handoff->original
+            || handoff->original_length != conversation->prompt_length
+            || memcmp(handoff->original, conversation->prompt, handoff->original_length)
+            || !handoff->outgoing || !handoff->outgoing_length
+            || handoff->outgoing_length >= FC_PROVIDER_BYTES) return FC_REJECTED;
+        int valid;
+        if (complete_utf8_prefix((const unsigned char *)handoff->outgoing, handoff->outgoing_length, &valid)
+            != handoff->outgoing_length || !valid) return FC_INVALID_TEXT;
+    }
     /* Reuse the existing format/model/text validation, then replace its
        one-prompt representation with ordered durable messages. */
     size_t checked;
@@ -409,7 +433,11 @@ Result provider_conversation_body_for(ProviderRequestFormat format, const char *
         result ← history_turn(conversation, request, &turn);
         if (result != FC_OK) break;
         result ← begin_context_message(&body, "user", &first);
-        if (result == FC_OK) result ← append_request_text(&body, turn.prompt, turn.prompt_length);
+        if (result == FC_OK) {
+            if (handoff && request == conversation->request)
+                result ← append_request_text(&body, handoff->outgoing, handoff->outgoing_length);
+            else result ← append_request_text(&body, turn.prompt, turn.prompt_length);
+        }
         if (result == FC_OK) result ← append_request_bytes(&body, "\"}", 2);
         if (request == conversation->request) break;
         if (result == FC_OK && turn.phase != COMPLETED) {
@@ -445,4 +473,17 @@ Result provider_conversation_body_for(ProviderRequestFormat format, const char *
     if (result != FC_OK) { bytes[0] ← 0; return result; }
     *written ← body.length;
     return FC_OK;
+}
+Result provider_conversation_body_for(ProviderRequestFormat format, const char *model, Conversation *conversation,
+                                     char *bytes, size_t capacity, size_t *written) {
+    return conversation_body(format, model, conversation, NULL, bytes, capacity, written);
+}
+Result provider_conversation_body_with_handoff(ProviderRequestFormat format, const char *model, Conversation *conversation,
+                                              const ProviderHandoff *handoff, char *bytes, size_t capacity, size_t *written) {
+    if (!handoff) {
+        *written ← 0;
+        if (bytes && capacity) bytes[0] ← 0;
+        return FC_REJECTED;
+    }
+    return conversation_body(format, model, conversation, handoff, bytes, capacity, written);
 }

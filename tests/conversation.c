@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "conversation.h"
+#include "file_window.h"
 #include "fixture_transport.h"
 #include "render_policy.h"
 #include "provider.h"
@@ -48,6 +49,40 @@ static void remove_directory(const char *path) {
     }
     assert(closedir(directory) == 0);
     assert(rmdir(path) == 0);
+}
+static void immutable_file_window_cases(void) {
+    char path[] ← "/tmp/fastchat-file-window-XXXXXX";
+    int writer ← mkstemp(path);
+    assert(writer >= 0);
+    const unsigned char head[] ← {'#', 0, '\r', '\n', 0xff};
+    const unsigned char tail[] ← {0xe2, 0x82, 0xac, 0, 0xfe};
+    uint64_t tail_offset ← (UINT64_C(1) << 32) + 4094;
+    uint64_t extent ← tail_offset + sizeof(tail);
+    assert(pwrite(writer, head, sizeof(head), 0) == (ssize_t)sizeof(head));
+    assert(pwrite(writer, tail, sizeof(tail), (off_t)tail_offset) == (ssize_t)sizeof(tail));
+    assert(close(writer) == 0);
+    int reader ← open(path, O_RDONLY | O_CLOEXEC);
+    assert(reader >= 0 && unlink(path) == 0);
+    assert(lseek(reader, 2, SEEK_SET) == 2);
+
+    unsigned char bytes[FILE_WINDOW_BYTES];
+    size_t length;
+    assert(read_immutable_file_window(reader, extent, 0, bytes, sizeof(head), &length) == FILE_READ_OK);
+    assert(length == sizeof(head) && !memcmp(bytes, head, length));
+    assert(read_immutable_file_window(reader, extent, tail_offset - 4094, bytes, sizeof(bytes), &length) == FILE_READ_OK);
+    assert(length == sizeof(bytes) && !memcmp(bytes + 4094, tail, 2));
+    assert(read_immutable_file_window(reader, extent, tail_offset + 2, bytes, sizeof(bytes), &length) == FILE_READ_OK);
+    assert(length == sizeof(tail) - 2 && !memcmp(bytes, tail + 2, length));
+    assert(lseek(reader, 0, SEEK_CUR) == 2);
+    assert(read_immutable_file_window(reader, extent, extent, bytes, sizeof(bytes), &length) == FILE_READ_OK && !length);
+    assert(read_immutable_file_window(reader, extent, extent + 1, bytes, sizeof(bytes), &length) == FILE_READ_RANGE && !length);
+    assert(read_immutable_file_window(reader, extent, 0, bytes, sizeof(bytes) + 1, &length) == FILE_READ_RANGE && !length);
+    assert(read_immutable_file_window(reader, extent - 1, 0, bytes, sizeof(bytes), &length) == FILE_READ_CHANGED && !length);
+    assert(read_file_exact(reader, bytes, 2, extent - 1) == FILE_READ_CHANGED);
+    assert(read_file_exact(reader, bytes, 2, INT64_MAX) == FILE_READ_RANGE);
+    assert(close(reader) == 0);
+    assert(read_immutable_file_window(-1, extent, 0, bytes, sizeof(bytes), &length) == FILE_READ_ERROR && !length);
+    puts("PASS bounded raw file windows preserve bytes and positioned offsets past 4 GiB");
 }
 static void fresh_conversation(Conversation *conversation, char *path) {
     strcpy(path, "/tmp/fastchat-test-XXXXXX");
@@ -1418,6 +1453,7 @@ static void settings_cases(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--file-window") == 0) { immutable_file_window_cases(); return 0; }
     if (argc == 2 && strcmp(argv[1], "--arena-reuse") == 0) { arena_reuse_case(); return 0; }
     if (argc == 3 && strcmp(argv[1], "replay") == 0) return fresh_process_replay(argv[2]);
     if (argc == 3 && strcmp(argv[1], "corpus") == 0) return comparison_corpus(argv[2]);
@@ -1426,6 +1462,7 @@ int main(int argc, char **argv) {
 
     lua_policy_cases();
     page_controls_cases();
+    immutable_file_window_cases();
     long_numbered_paging_case();
     native_retry_order_case();
     arena_hostile_cases();
