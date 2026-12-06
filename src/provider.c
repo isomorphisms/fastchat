@@ -402,6 +402,8 @@ static Result conversation_body(ProviderRequestFormat format, const char *model,
         ProviderHandoff current;
         Result bound ← provider_bind_handoff(conversation, &current);
         if (bound != FC_OK) return bound;
+        if (handoff->mode != PROVIDER_APPEND_PREPARED_MESSAGE && handoff->mode != PROVIDER_COMPLETE_PREPARED_CONTEXT)
+            return FC_REJECTED;
         if (handoff->journal_device != current.journal_device || handoff->journal_inode != current.journal_inode
             || handoff->request != conversation->request
             || handoff->attempt != conversation->attempt || !handoff->original
@@ -426,9 +428,10 @@ static Result conversation_body(ProviderRequestFormat format, const char *model,
     if (count < 0 || (size_t)count >= sizeof(prefix)) return FC_REJECTED;
     result ← append_request_bytes(&body, prefix, (size_t)count);
     int first ← 1;
-    /* The body remains 8192 bytes at the actual transport boundary. Refuse
-       excess history explicitly; never silently drop or summarize a turn. */
-    for (uint64_t request ← 1; result == FC_OK && request <= conversation->request; request++) {
+    /* An explicitly complete Pauly prompt already contains its selected history. */
+    uint64_t first_request ← handoff && handoff->mode == PROVIDER_COMPLETE_PREPARED_CONTEXT
+        ? conversation->request : 1;
+    for (uint64_t request ← first_request; result == FC_OK && request <= conversation->request; request++) {
         HistoryTurn turn;
         result ← history_turn(conversation, request, &turn);
         if (result != FC_OK) break;

@@ -50,6 +50,12 @@ jobs:
           "${{ steps.ick.outputs.compiler }}" "${{ env.ICK_SUPPORT }}"
           "$GITHUB_WORKSPACE/http2/prefix" "$GITHUB_WORKSPACE/http2-tests"
           ${{ steps.ick.outputs.link_flags }}
+      - name: Build Pauly Shore loopback receiver through ICK
+        run: >
+          grease/_bin/cxx-asan/ysh scripts/test-http2.grease
+          "${{ steps.ick.outputs.compiler }}" "${{ env.ICK_SUPPORT }}"
+          "$GITHUB_WORKSPACE/http2/prefix" "$GITHUB_WORKSPACE/pauly-handoff-receiver" --pauly-receiver
+          ${{ steps.ick.outputs.link_flags }}
       - name: Verify staged conversation snapshots through ICK
         run: |
           grease/_bin/cxx-asan/ysh scripts/test-import-snapshot.grease \
@@ -79,6 +85,7 @@ jobs:
           if-no-files-found: error
           path: |
             http2-tests
+            pauly-handoff-receiver
             import-snapshot-check
             import-ingress-check
             qualification-http2/boundary.log

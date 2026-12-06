@@ -38,6 +38,8 @@ try {
         "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
         "-keyout", key, "-out", cert], {stdio: "ignore"});
     const requests = new Map();
+    let interruptAt = 1;
+    let replies = [];
     server = createSecureServer({cert: await readFile(cert), key: await readFile(key)});
     server.on("stream", async (stream, headers) => {
         const endpoint = headers[":path"];
@@ -47,15 +49,15 @@ try {
         for await (const chunk of stream) chunks.push(chunk);
         observed.push(Buffer.concat(chunks));
         stream.respond({":status": 200, "content-type": "text/event-stream"});
-        // End the first response before the terminal marker. The remote already received its body.
-        const first = observed.length === 1;
-        const text = first ? "partial" : "accepted";
+        // The chosen request reaches the server before the response is interrupted.
+        const interrupted = observed.length === interruptAt;
+        const text = interrupted ? "partial" : replies[observed.length - 1] ?? "accepted";
         const event = endpoint === "/responses" ? {type:"response.output_text.delta", delta:text}
             : {choices:[{index:0, delta:{content:text}}]};
         stream.write("data: " + JSON.stringify(event) + "\n\n");
-        if (!first && endpoint === "/responses")
+        if (!interrupted && endpoint === "/responses")
             stream.write('data: {"type":"response.completed","response":{"status":"completed"}}\n\n');
-        stream.end(first ? "" : "data: [DONE]\n\n");
+        stream.end(interrupted ? "" : "data: [DONE]\n\n");
     });
     await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
     const origin = `https://127.0.0.1:${server.address().port}`;
@@ -98,6 +100,51 @@ try {
         const history = await readFile(path.join(journal, "history.events"));
         assert(history.includes(question) && !history.includes(Buffer.from("Archive reading:")));
         console.log(`PASS ${field}: original journal; exact ${sent[0].length}-byte HTTP/2 body on both attempts; completed reply`);
+    }
+
+    // Each seed turn traverses the real sender, FastChat and the loopback provider.
+    // FastChat alone also holds an earlier sentinel, which must never leak into this handoff.
+    const prior = ["opening instruction", "middle should disappear", "latest exchange"];
+    replies = ["opening acknowledgment", "omitted reply", "latest answer"];
+    interruptAt = 4;
+    for (const [endpoint, field] of [["/chat", "messages"], ["/responses", "input"]]) {
+        requests.delete(endpoint);
+        const root = path.join(stage, "positional-" + field);
+        const thread = path.join(root, "pauly"), journal = path.join(root, "fastchat");
+        const composer = path.join(root, "composer");
+        await mkdir(root, {mode: 0o700});
+        async function send(turn, mode, action, text) {
+            await writeFile(composer, text);
+            const args = [path.join(sender, "run.grease"), grease, thread, turn, "3072", mode,
+                receiver, journal, origin, cert, endpoint, action, composer];
+            return run(args, Buffer.from(text));
+        }
+        for (const [index, text] of prior.entries()) {
+            const turn = String(index + 1).padStart(6, "0");
+            const seeded = await send(turn, "literal", index === 0 ? "seed" : "prior", text);
+            assert.equal(seeded.code, 0, seeded.stderr);
+            assert.equal(await readFile(path.join(thread, turn, "reply.txt"), "utf8"), replies[index]);
+        }
+        const turn = "000004", current = 'Now answer "this" once.\nλ';
+        const expectedPrompt = current
+            + "\n\n[history 000001/user.txt]\n" + prior[0] + "\n\n[history 000001/reply.txt]\n" + replies[0]
+            + "\n\n[history 000003/user.txt]\n" + prior[2] + "\n\n[history 000003/reply.txt]\n" + replies[2];
+        const first = await send(turn, "head-tail", "select", current);
+        assert.equal(first.code, 1, first.stderr);
+        assert.match(first.stderr, /FastChat reopened the uncertain attempt/);
+        assert.equal(await readFile(path.join(thread, turn, "outgoing.txt"), "utf8"), expectedPrompt);
+        const retry = await send(turn, "retry", "retry", current);
+        assert.equal(retry.code, 0, retry.stderr);
+        const seen = requests.get(endpoint);
+        assert.equal(seen.length, 5);
+        assert.deepEqual(JSON.parse(seen[3]), {model: "fixture", stream: true,
+            [field]: [{role: "user", content: expectedPrompt}]});
+        assert.deepEqual(seen[3], seen[4]);
+        assert.equal(await readFile(path.join(thread, turn, "user.txt"), "utf8"), current);
+        assert.equal(await readFile(path.join(thread, turn, "reply.txt"), "utf8"), "accepted");
+        const history = await readFile(path.join(journal, "history.events"));
+        assert(history.includes("fastchat-journal-only") && history.includes(prior[1]) && history.includes(current));
+        console.log(`PASS ${field}: head and tail once, omitted middle, original journal, identical retry, delivered reply`);
     }
 } finally {
     if (server?.listening) await new Promise(resolve => server.close(resolve));

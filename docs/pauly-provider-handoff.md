@@ -7,9 +7,16 @@ composer bytes to the sender. When the receiver returns, the caller supplies
 Pauly's saved original and its assembled outgoing bytes and their explicit
 lengths. `transport_boundary_send_handoff` checks the live journal identity,
 request, attempt, original bytes, UTF-8 and provider body capacity before
-submitting. An invalid or missing handoff returns an error. Older turns come
-from the journal. The final user message carries the prepared text. Literal
-sends still use `transport_boundary_send`.
+submitting. An invalid or missing handoff returns an error.
+
+The default `PROVIDER_APPEND_PREPARED_MESSAGE` keeps earlier journal turns as
+separate role messages and sends the prepared text as the final user message.
+For a positional Pauly prompt, set `mode` to
+`PROVIDER_COMPLETE_PREPARED_CONTEXT` on the bound handoff. Both provider
+formats then receive exactly one user message containing Pauly's saved
+`outgoing.txt`, including its historical speaker labels. FastChat retains
+the full local journal. The caller must use the same mode when replaying a
+frozen Pauly turn. Literal sends still use `transport_boundary_send`.
 
 A controller must keep the selected Pauly thread and turn with its FastChat
 request across process restarts. An explicit retry gets a fresh attempt
@@ -38,3 +45,16 @@ the earlier exchange and the reply recorded by Pauly. Chat Completions and
 Responses each run separately. It also checks stale journal, request, attempt
 and original bindings, malformed UTF-8, escaped-body overflow, a mismatched
 retry prompt and attempted replay after successful delivery.
+
+Use a Pauly sender with `head-tail` support for the positional cases. The test
+sends three ordinary turns through the loopback provider, then checks the
+fourth request against the independently specified opening exchange, latest
+exchange and exact current message. Its receiver reads the frozen turn's
+`position-policy.tsv` marker to choose the complete-prompt handoff on both
+the original send and the retry. A middle exchange and a FastChat-only
+journal message must be absent on the wire. The test reopens both stores,
+retries the interrupted request and checks the delivered reply.
+
+The HTTP/2 qualification workflow includes `pauly-handoff-receiver` in its
+artifact. The cross-repository test runs wherever both that executable and the
+Pauly sender are available.
