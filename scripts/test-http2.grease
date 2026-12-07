@@ -14,12 +14,16 @@ if (len(options) > 0 and options[0] === '--pauly-receiver') {
   setvar test_source = 'pauly_handoff.c'
   setvar options = options[1:]
 }
+if (len(options) > 0 and options[0] === '--native-pauly') {
+  setvar test_source = 'native_pauly.c'
+  setvar options = options[1:]
+}
 var directory = $(dirname "$0")
 var repository = $(realpath "$directory/..")
 "$compiler" "-B$support/" -std=c11 -O2 -D_FILE_OFFSET_BITS=64 -Wall -Wextra -Werror \
   "-I$repository/src" "-I$repository/transport/native" "-I$repository/third-party/appendfat-arena" "-I$prefix/include" \
   -ffunction-sections -fdata-sections @options "$repository/src/conversation.c" "$repository/src/provider.c" \
-  "$repository/src/transport_boundary.c" "$repository/transport/native/curl_transport.c" \
+  "$repository/src/transport_boundary.c" "$repository/src/pauly-send.c" "$repository/transport/native/curl_transport.c" \
   "$repository/transport/native/sse.c" "$repository/transport/native/provider_framing.c" \
   "$repository/tests/$test_source" -Wl,--gc-sections \
   "$prefix/lib/libcurl.a" "$prefix/lib/libnghttp2.a" "$prefix/lib/libssl.a" "$prefix/lib/libcrypto.a" \

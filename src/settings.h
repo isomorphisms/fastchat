@@ -6,6 +6,7 @@ typedef struct {
     AttemptProvider provider;
     char ca[2048];
     char authorization[2048];
+    char pauly[96]; /* empty/off preserves version 1 settings */
 } ProviderSettings;
 
 int settings_valid(const ProviderSettings *);

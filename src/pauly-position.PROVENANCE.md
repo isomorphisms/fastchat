@@ -1,0 +1,1 @@
+Exact mirror of isomorphisms/pauly-shore@6df98b1acb222b94b44d23bc8614b9c0459dc9ee:native/position.h (PR #42). The hosted acceptance compares bytes and runs the original AWK oracle. Do not fork the policy here.
