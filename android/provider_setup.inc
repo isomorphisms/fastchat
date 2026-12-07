@@ -77,6 +77,7 @@ static void adopt_settings(Presentation *presentation, const ProviderSettings *s
     strcpy(presentation->model, settings->provider.model);
     strcpy(presentation->provider_path, settings->provider.path);
     presentation->http2 ← 1;
+    (void)pauly_config(settings->pauly,&presentation->pauly);
     presentation->configuration_failure ← 0;
 }
 static Result configure_transport(Presentation *presentation) {
@@ -196,8 +197,9 @@ static void show_settings(Presentation *presentation) {
         }
         (*environment)->CallVoidMethod(environment, scroll, method(environment, scroll, "setBackgroundColor", "(I)V"), (jint)CHARCOAL_BACKGROUND);
         const char *labels[] ← {"HTTPS origin", "Endpoint path", "Model", "Format: chat-completions or responses",
-            "Authorization header (optional)", "CA: system or an absolute PEM path"};
-        for (unsigned index ← 0; index < 6; index++) {
+            "Authorization header (optional)", "CA: system or an absolute PEM path",
+            "Pauly: off or mode [width bytes seed]"};
+        for (unsigned index ← 0; index < 7; index++) {
             jclass label_type ← (*environment)->FindClass(environment, "android/widget/TextView");
             jobject label ← (*environment)->NewObject(environment, label_type,
                 (*environment)->GetMethodID(environment, label_type, "<init>", "(Landroid/content/Context;)V"), activity);
@@ -206,7 +208,7 @@ static void show_settings(Presentation *presentation) {
             jclass edit_type ← (*environment)->FindClass(environment, "android/widget/EditText");
             jobject edit ← (*environment)->NewObject(environment, edit_type,
                 (*environment)->GetMethodID(environment, edit_type, "<init>", "(Landroid/content/Context;)V"), activity);
-            const int limits[] ← {511, 255, 128, 31, 2047, 2047};
+            const int limits[] ← {511, 255, 128, 31, 2047, 2047, 95};
             bound_editor(environment, edit, limits[index]);
             (*environment)->CallVoidMethod(environment, edit, method(environment, edit, "setInputType", "(I)V"), index == 4 ? 0x81 : 0x80001);
             (*environment)->CallVoidMethod(environment, edit, method(environment, edit, "setSingleLine", "(Z)V"), JNI_TRUE);
@@ -244,6 +246,7 @@ static void show_settings(Presentation *presentation) {
     set_field(presentation, presentation->settings_fields[3], settings.provider.backend == PROVIDER_RESPONSE ? "responses" : "chat-completions");
     set_field(presentation, presentation->settings_fields[4], settings.authorization);
     set_field(presentation, presentation->settings_fields[5], settings.ca);
+    set_field(presentation, presentation->settings_fields[6], settings.pauly[0] ? settings.pauly : "off");
     private_bytes_clear(&settings, sizeof(settings));
     if (!clear_java_failure(presentation, environment)) {
         persist_draft(presentation);
@@ -268,11 +271,11 @@ static void save_settings(Presentation *presentation) {
     memset(&settings, 0, sizeof(settings));
     char format[32];
     char *destinations[] ← {settings.provider.origin, settings.provider.path, settings.provider.model,
-        format, settings.authorization, settings.ca};
+        format, settings.authorization, settings.ca, settings.pauly};
     size_t capacities[] ← {sizeof(settings.provider.origin), sizeof(settings.provider.path), sizeof(settings.provider.model),
-        sizeof(format), sizeof(settings.authorization), sizeof(settings.ca)};
+        sizeof(format), sizeof(settings.authorization), sizeof(settings.ca), sizeof(settings.pauly)};
     Result result ← FC_OK;
-    for (unsigned index ← 0; result == FC_OK && index < 6; index++) {
+    for (unsigned index ← 0; result == FC_OK && index < 7; index++) {
         size_t length;
         result ← editor_bytes(presentation, presentation->settings_fields[index], destinations[index], capacities[index]-1, &length);
         if (result == FC_OK) destinations[index][length] ← 0;

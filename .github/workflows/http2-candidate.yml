@@ -56,6 +56,25 @@ jobs:
           "${{ steps.ick.outputs.compiler }}" "${{ env.ICK_SUPPORT }}"
           "$GITHUB_WORKSPACE/http2/prefix" "$GITHUB_WORKSPACE/pauly-handoff-receiver" --pauly-receiver
           ${{ steps.ick.outputs.link_flags }}
+      - name: Exact Pauly native selector and independent oracle
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: isomorphisms/pauly-shore
+          ref: 6df98b1acb222b94b44d23bc8614b9c0459dc9ee
+          path: pauly-reference
+          persist-credentials: false
+      - name: Compare the native selector with the original Pauly implementation
+        run: |
+          cmp src/pauly-position.h pauly-reference/native/position.h
+          "${{ steps.ick.outputs.compiler }}" "-B${{ env.ICK_SUPPORT }}/" -std=c11 -O2 -Wall -Wextra -Werror ${{ steps.ick.outputs.link_flags }} pauly-reference/native/position-driver.c -o position-driver
+          python3 pauly-reference/native/test-position.py ./position-driver
+      - name: Build and qualify the shared Android Send boundary on host
+        run: |
+          grease/_bin/cxx-asan/ysh scripts/test-http2.grease \
+            "${{ steps.ick.outputs.compiler }}" "${{ env.ICK_SUPPORT }}" \
+            "$GITHUB_WORKSPACE/http2/prefix" "$GITHUB_WORKSPACE/native-pauly-tests" --native-pauly \
+            ${{ steps.ick.outputs.link_flags }}
+          node tests/test-native-pauly.mjs "$GITHUB_WORKSPACE/native-pauly-tests"
       - name: Verify staged conversation snapshots through ICK
         run: |
           grease/_bin/cxx-asan/ysh scripts/test-import-snapshot.grease \
@@ -86,6 +105,8 @@ jobs:
           path: |
             http2-tests
             pauly-handoff-receiver
+            native-pauly-tests
+            position-driver
             import-snapshot-check
             import-ingress-check
             qualification-http2/boundary.log

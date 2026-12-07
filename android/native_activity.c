@@ -4,6 +4,7 @@
 #include "render_policy.h"
 #include "transport_boundary.h"
 #include "settings.h"
+#include "pauly-send.h"
 #include "page_controls.h"
 #include "timeline_projection.h"
 #include "import_worker.h"
@@ -75,7 +76,7 @@ typedef struct {
     M3Theme theme;
     uint64_t native_revision, native_request, native_offset;
     int composer_attached;
-    jobject settings_panel, settings_layout, settings_fields[6];
+    jobject settings_panel, settings_layout, settings_fields[7];
     int settings_visible, settings_attached, configuration_failure, acceptance;
     uint64_t draft_check_ns;
     jchar draft_checkpoint[4096];
@@ -86,6 +87,7 @@ typedef struct {
     TransportBoundary network;
     int http2;
     char model[129], provider_path[256];
+    PaulyConfig pauly;
     uint64_t viewed_request;
     HistoryTurn selected_turn;
     int timer, running, cancel, failure;
@@ -702,7 +704,9 @@ static Result submit_composer(Presentation *presentation) {
     }
     AttemptProvider provider;
     if (result == FC_OK) result ← selected_provider(presentation, &provider);
-    if (result == FC_OK) result ← submit_text_to(&presentation->conversation, bytes, length, &provider);
+    if (result == FC_OK) result ← pauly_submit(&presentation->conversation, bytes, length, &provider, &presentation->pauly);
+    if (result != FC_OK && presentation->pauly.mode != PAULY_OFF && !presentation->message[0])
+        report_problem(presentation, "Pauly selection refused: check byte budget and journal");
     if (result == FC_OK) {
         jstring empty ← (*environment)->NewStringUTF(environment, "");
         (*environment)->CallVoidMethod(environment, presentation->composer,
@@ -759,7 +763,7 @@ static void send_or_cancel(Presentation *presentation) {
         presentation->message[0] ← 0;
         presentation->last_barrier_ns ← monotonic_ns();
         fixture_transport_open(&presentation->transport, &presentation->conversation);
-        if (presentation->http2 && transport_boundary_send(&presentation->network, presentation->model, presentation->provider_path) != FC_OK) {
+        if (presentation->http2 && pauly_send(&presentation->network, presentation->model, presentation->provider_path) != FC_OK) {
             /* Request adaptation refused before fc_submit. It is a known local
                refusal, not an unknown remote outcome and not a retry trigger. */
             admit_event(&presentation->conversation, presentation->conversation.request, presentation->conversation.attempt, FAILURE);
@@ -1082,7 +1086,7 @@ static void destroyed(ANativeActivity *activity) {
     if (presentation->composer_manager) (*activity->env)->DeleteGlobalRef(activity->env, presentation->composer_manager);
     if (presentation->settings_panel) (*activity->env)->DeleteGlobalRef(activity->env, presentation->settings_panel);
     if (presentation->settings_layout) (*activity->env)->DeleteGlobalRef(activity->env, presentation->settings_layout);
-    for (unsigned index ← 0; index < 6; index++)
+    for (unsigned index ← 0; index < 7; index++)
         if (presentation->settings_fields[index]) (*activity->env)->DeleteGlobalRef(activity->env, presentation->settings_fields[index]);
     if (presentation->window) ANativeWindow_release(presentation->window);
     if (presentation->mode == UI_LIVE) conversation_close(&presentation->conversation);

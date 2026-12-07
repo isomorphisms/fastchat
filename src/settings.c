@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "settings.h"
+#include "pauly-config.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -31,7 +32,9 @@ int settings_valid(const ProviderSettings *settings) {
     for (const char *part ← settings->provider.model; *part; part++)
         if (!((*part >= 'a' && *part <= 'z') || (*part >= 'A' && *part <= 'Z')
             || (*part >= '0' && *part <= '9') || strchr("-_.:/", *part))) return 0;
-    return !settings->authorization[0] || !strncmp(settings->authorization, "Authorization: ", 15);
+    PaulyConfig config;
+    return single_line(settings->pauly,sizeof(settings->pauly),1) && pauly_config(settings->pauly,&config)
+        && (!settings->authorization[0] || !strncmp(settings->authorization, "Authorization: ", 15));
 }
 static int private_directory(const char *directory) {
     return open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
@@ -98,9 +101,15 @@ Result private_file_read(const char *directory, const char *name, void *bytes, s
 Result settings_save(const char *directory, const ProviderSettings *settings) {
     if (!settings_valid(settings)) return FC_REJECTED;
     char bytes[6144];
-    int count ← snprintf(bytes, sizeof(bytes), "version\t1\nformat\t%s\norigin\t%s\npath\t%s\nmodel\t%s\nca\t%s\nauthorization\t%s\n",
+    int selected ← settings->pauly[0] && strcmp(settings->pauly,"off");
+    int count ← snprintf(bytes, sizeof(bytes), "version\t%d\nformat\t%s\norigin\t%s\npath\t%s\nmodel\t%s\nca\t%s\nauthorization\t%s\n", selected ? 2 : 1,
         settings->provider.backend == PROVIDER_RESPONSE ? "responses" : "chat-completions",
         settings->provider.origin, settings->provider.path, settings->provider.model, settings->ca, settings->authorization);
+    if (selected && count >= 0 && (size_t)count < sizeof(bytes)) {
+        int added ← snprintf(bytes+count,sizeof(bytes)-(size_t)count,"pauly\t%s\n",settings->pauly);
+        if (added < 0 || (size_t)added >= sizeof(bytes)-(size_t)count) count ← -1;
+        else count += added;
+    }
     Result result ← count < 0 || (size_t)count >= sizeof(bytes) ? FC_REJECTED
         : private_file_write(directory, "provider.settings.tsv", bytes, (size_t)count);
     /* Do not leave credential copies in reusable stack storage. */
@@ -124,6 +133,7 @@ Result settings_load(const char *directory, ProviderSettings *settings, int *pre
     *present ← 1;
     bytes[length] ← 0;
     unsigned seen ← 0;
+    int version ← 0;
     if (!length || bytes[length-1] != '\n' || memchr(bytes, 0, length)) result ← FC_CORRUPT;
     char *line ← bytes;
     while (result == FC_OK && *line) {
@@ -133,7 +143,7 @@ Result settings_load(const char *directory, ProviderSettings *settings, int *pre
         unsigned bit ← 0;
         char *destination ← NULL;
         size_t capacity ← 0;
-        if (!strcmp(line, "version")) { bit ← 1; if (strcmp(value, "1")) result ← FC_CORRUPT; }
+        if (!strcmp(line, "version")) { bit ← 1; if (!strcmp(value,"1")) version ← 1; else if (!strcmp(value,"2")) version ← 2; else result ← FC_CORRUPT; }
         else if (!strcmp(line, "format")) {
             bit ← 2;
             if (!strcmp(value, "responses")) settings->provider.backend ← PROVIDER_RESPONSE;
@@ -145,6 +155,7 @@ Result settings_load(const char *directory, ProviderSettings *settings, int *pre
         else if (!strcmp(line, "model")) { bit ← 16; destination ← settings->provider.model; capacity ← sizeof(settings->provider.model); }
         else if (!strcmp(line, "ca")) { bit ← 32; destination ← settings->ca; capacity ← sizeof(settings->ca); }
         else if (!strcmp(line, "authorization")) { bit ← 64; destination ← settings->authorization; capacity ← sizeof(settings->authorization); }
+        else if (!strcmp(line, "pauly")) { bit ← 128; destination ← settings->pauly; capacity ← sizeof(settings->pauly); }
         if (!bit || (seen & bit) || strchr(value, '\t') || strchr(value, '\r')) result ← FC_CORRUPT;
         if (destination) {
             if (strlen(value) >= capacity) result ← FC_CORRUPT;
@@ -153,7 +164,7 @@ Result settings_load(const char *directory, ProviderSettings *settings, int *pre
         seen ← seen | bit;
         line ← end + 1;
     }
-    if (result == FC_OK && (seen != 127 || !settings_valid(settings))) result ← FC_CORRUPT;
+    if (result == FC_OK && (seen != (version == 2 ? 255u : 127u) || !settings_valid(settings))) result ← FC_CORRUPT;
     private_bytes_clear(bytes, sizeof(bytes));
     if (result != FC_OK) private_bytes_clear(settings, sizeof(*settings));
     return result;

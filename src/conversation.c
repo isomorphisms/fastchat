@@ -11,7 +11,7 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
-enum { RECORD_HEADER ← 64, RECORD_BYTES ← RECORD_HEADER + FC_PROMPT_BYTES, RESERVATION_BYTES ← 65536 };
+enum { RECORD_HEADER ← 64, RECORD_BYTES ← RECORD_HEADER + 2*FC_PROMPT_BYTES + 4 + FC_PREPARED_BYTES, RESERVATION_BYTES ← 65536 };
 
 uint32_t checksum_bytes(uint32_t checksum, const void *bytes, size_t length) {
     const unsigned char *input ← bytes;
@@ -80,6 +80,10 @@ static Result decode_provider(const unsigned char *bytes, size_t length, Attempt
     memcpy(provider->path, bytes + 8 + origin, path);
     memcpy(provider->model, bytes + 8 + origin + path, model);
     return attempt_provider_valid(provider) ? FC_OK : FC_CORRUPT;
+}
+static int same_provider(const AttemptProvider *a, const AttemptProvider *b) {
+    return a && b && a->backend == b->backend && !strcmp(a->origin,b->origin)
+        && !strcmp(a->path,b->path) && !strcmp(a->model,b->model);
 }
 static int read_exact(int file, void *bytes, size_t length, uint64_t offset) {
     return read_file_exact(file, bytes, length, offset) == FILE_READ_OK;
@@ -227,12 +231,20 @@ static void begin_pending_extent(Conversation *conversation, Event event) {
 static Result publish_record(Conversation *conversation, Event event, uint64_t request,
                              uint64_t attempt, const char *prompt, size_t prompt_length) {
     if (conversation->sequence == UINT64_MAX || prompt_length > FC_PROMPT_BYTES
-        || conversation->journal_end > (uint64_t)INT64_MAX - RECORD_HEADER - prompt_length)
+        || conversation->journal_end > (uint64_t)INT64_MAX - RECORD_BYTES)
         return storage_failure(conversation);
     unsigned char record[RECORD_BYTES];
     memset(record, 0, RECORD_HEADER);
     size_t length ← RECORD_HEADER + prompt_length;
-    memcpy(record, "FC02", 4);
+    int prepared ← event == SUBMIT && conversation->prepared_length != 0;
+    memcpy(record, prepared ? "FC03" : "FC02", 4);
+    if (prepared) {
+        encode_number(record + length, conversation->prepared_length, 4);
+        length += 4;
+        memcpy(record + length, conversation->prepared, conversation->prepared_length);
+        length += conversation->prepared_length;
+        length += encode_provider(&conversation->prepared_provider, record + length);
+    }
     encode_number(record + 4, length, 4);
     encode_number(record + 8, conversation->sequence + 1, 8);
     encode_number(record + 16, request, 8);
@@ -311,15 +323,38 @@ static Result replay_record(Conversation *conversation, const unsigned char *rec
     uint64_t extent ← decode_number(record + 32, 8);
     uint32_t checksum ← (uint32_t)decode_number(record + 40, 4);
     size_t prompt_length ← (size_t)decode_number(record + 48, 4);
+    int prepared ← !memcmp(record, "FC03", 4);
     if (decode_number(record + 8, 8) != conversation->sequence + 1
         || decode_number(record + 52, 8) != conversation->conversation
-        || length != RECORD_HEADER + prompt_length || !event_is_admissible(conversation, event)) return FC_CORRUPT;
+        || prompt_length > FC_PROMPT_BYTES || length < RECORD_HEADER + prompt_length
+        || (!prepared && length != RECORD_HEADER + prompt_length)
+        || (prepared && event != SUBMIT) || !event_is_admissible(conversation, event)) return FC_CORRUPT;
+    if (event == SUBMIT) {
+        conversation->prepared_length ← 0;
+        memset(&conversation->prepared_provider, 0, sizeof(conversation->prepared_provider));
+        if (prepared) {
+            size_t offset ← RECORD_HEADER + prompt_length;
+            if (length - offset < 4) return FC_CORRUPT;
+            size_t n ← (size_t)decode_number(record + offset, 4);
+            offset += 4;
+            if (!n || n > FC_PREPARED_BYTES || n < prompt_length || n > length-offset
+                || memcmp(record+offset, record+RECORD_HEADER, prompt_length)) return FC_CORRUPT;
+            int valid;
+            if (complete_utf8_prefix(record+offset,n,&valid) != n || !valid
+                || decode_provider(record+offset+n,length-offset-n,&conversation->prepared_provider) != FC_OK
+                || (conversation->prepared_provider.backend != PROVIDER_CHAT
+                    && conversation->prepared_provider.backend != PROVIDER_RESPONSE)) return FC_CORRUPT;
+            memcpy(conversation->prepared,record+offset,n);
+            conversation->prepared_length ← n;
+        }
+    }
     if (event == ATTEMPT_SUBMIT) {
         if (attempt != conversation->attempt + 1
             || checksum != 0xffffffffu
             || extent != conversation->arena_high_water
             || request != conversation->request
-            || decode_provider(record + RECORD_HEADER, prompt_length, &conversation->provider) != FC_OK) return FC_CORRUPT;
+            || decode_provider(record + RECORD_HEADER, prompt_length, &conversation->provider) != FC_OK
+            || (conversation->prepared_length && !same_provider(&conversation->prepared_provider,&conversation->provider))) return FC_CORRUPT;
         conversation->response_base ← extent;
         conversation->extents ← (Extents){0};
         conversation->extents.capacity ←
@@ -360,7 +395,7 @@ static Result replay_journal(Conversation *conversation) {
         if (remaining < RECORD_HEADER) break;
         if (!read_exact(conversation->journal, record, RECORD_HEADER, conversation->journal_end)) return FC_CORRUPT;
         size_t length ← (size_t)decode_number(record + 4, 4);
-        if (memcmp(record, "FC02", 4) || length < RECORD_HEADER || length > RECORD_BYTES) return FC_CORRUPT;
+        if ((memcmp(record, "FC02", 4) && memcmp(record, "FC03", 4)) || length < RECORD_HEADER || length > RECORD_BYTES) return FC_CORRUPT;
         if (remaining < length) break;
         if (!read_exact(conversation->journal, record, length, conversation->journal_end)) return FC_CORRUPT;
         uint32_t expected ← (uint32_t)decode_number(record + 60, 4);
@@ -446,7 +481,8 @@ void conversation_close(Conversation *conversation) {
     conversation->journal ← -1;
     conversation->directory ← -1;
 }
-static Result begin_request(Conversation *conversation, Event event, const char *text, size_t length, const AttemptProvider *provider) {
+static Result begin_request(Conversation *conversation, Event event, const char *text, size_t length, const AttemptProvider *provider,
+                            const char *prepared, size_t prepared_length) {
     if (conversation->poisoned) return FC_STORAGE_ERROR;
     if (!event_is_admissible(conversation, event)) return FC_REJECTED;
     if (provider && !attempt_provider_valid(provider)) return FC_REJECTED;
@@ -454,6 +490,15 @@ static Result begin_request(Conversation *conversation, Event event, const char 
     size_t identity_length ← encode_provider(provider, identity);
     if (conversation->request == UINT64_MAX || conversation->attempt == UINT64_MAX || conversation->sequence > UINT64_MAX - 2)
         return FC_REJECTED;
+    if (event == RETRY && conversation->prepared_length
+        && !same_provider(provider, &conversation->prepared_provider)) return FC_REJECTED;
+    if (event == SUBMIT) {
+        conversation->prepared_length ← prepared_length;
+        if (prepared_length) {
+            memcpy(conversation->prepared, prepared, prepared_length);
+            conversation->prepared_provider ← *provider;
+        } else memset(&conversation->prepared_provider, 0, sizeof(conversation->prepared_provider));
+    }
     /* The user decision is durable before a fresh transport identity exists. */
     if (publish_record(conversation, event, conversation->request + (event == SUBMIT),
                        conversation->attempt, text, length) != FC_OK) return FC_STORAGE_ERROR;
@@ -472,13 +517,25 @@ Result submit_text_to(Conversation *conversation, const char *text, size_t lengt
     if (!length || length > FC_PROMPT_BYTES) return FC_REJECTED;
     int valid;
     if (complete_utf8_prefix((const unsigned char *)text, length, &valid) != length || !valid) return FC_INVALID_TEXT;
-    return begin_request(conversation, SUBMIT, text, length, provider);
+    return begin_request(conversation, SUBMIT, text, length, provider, NULL, 0);
+}
+Result submit_prepared_text_to(Conversation *conversation, const char *text, size_t length,
+    const AttemptProvider *provider, const char *prepared, size_t prepared_length) {
+    if (!text || !length || length > FC_PROMPT_BYTES || !provider
+        || (provider->backend != PROVIDER_CHAT && provider->backend != PROVIDER_RESPONSE)
+        || !prepared || prepared_length < length || prepared_length > FC_PREPARED_BYTES
+        || memcmp(text, prepared, length)) return FC_REJECTED;
+    int valid;
+    if (complete_utf8_prefix((const unsigned char *)text,length,&valid) != length || !valid
+        || complete_utf8_prefix((const unsigned char *)prepared,prepared_length,&valid) != prepared_length || !valid)
+        return FC_INVALID_TEXT;
+    return begin_request(conversation, SUBMIT, text, length, provider, prepared, prepared_length);
 }
 Result retry_request(Conversation *conversation) {
     return retry_request_to(conversation, NULL);
 }
 Result retry_request_to(Conversation *conversation, const AttemptProvider *provider) {
-    return begin_request(conversation, RETRY, NULL, 0, provider);
+    return begin_request(conversation, RETRY, NULL, 0, provider, NULL, 0);
 }
 Result commit_stored_prefix(Conversation *conversation) {
     if (conversation->poisoned) return FC_STORAGE_ERROR;
@@ -605,11 +662,11 @@ const char *event_name(Event event) {
         "model_uncertain", "retry_requested", "transport_attempt_submitted", "model_tool" };
     return event > 0 && event <= TOOL ? names[event] : names[0];
 }
-Result history_turn(Conversation *conversation, uint64_t wanted, HistoryTurn *turn) {
-    if (!wanted || wanted > conversation->request || conversation->poisoned) return FC_REJECTED;
+Result history_next(Conversation *conversation, uint64_t *cursor, HistoryTurn *turn) {
+    if (!cursor || *cursor > conversation->journal_end || conversation->poisoned) return FC_REJECTED;
     memset(turn, 0, sizeof(*turn));
     unsigned char record[RECORD_BYTES];
-    uint64_t position ← 0;
+    uint64_t position ← *cursor;
     while (position < conversation->journal_end) {
         if (!read_exact(conversation->journal, record, RECORD_HEADER, position)) return FC_CORRUPT;
         size_t length ← (size_t)decode_number(record + 4, 4);
@@ -617,13 +674,17 @@ Result history_turn(Conversation *conversation, uint64_t wanted, HistoryTurn *tu
             || !read_exact(conversation->journal, record, length, position)) return FC_CORRUPT;
         uint32_t crc ← (uint32_t)decode_number(record + 60, 4);
         memset(record + 60, 0, 4);
-        if (memcmp(record, "FC02", 4) || checksum_bytes(0xffffffffu, record, length) != crc) return FC_CORRUPT;
-        if (decode_number(record + 16, 8) == wanted) {
+        if ((memcmp(record, "FC02", 4) && memcmp(record, "FC03", 4))
+            || checksum_bytes(0xffffffffu, record, length) != crc) return FC_CORRUPT;
+        uint64_t wanted ← decode_number(record + 16, 8);
+        if (turn->request && wanted != turn->request) break;
+        {
             Event event ← (Event)decode_number(record + 44, 4);
             uint64_t absolute ← decode_number(record + 32, 8);
             if (event == SUBMIT) {
                 turn->request ← wanted;
-                turn->prompt_length ← length - RECORD_HEADER;
+                turn->prompt_length ← (size_t)decode_number(record + 48, 4);
+                if (turn->prompt_length > FC_PROMPT_BYTES || turn->prompt_length > length-RECORD_HEADER) return FC_CORRUPT;
                 memcpy(turn->prompt, record + RECORD_HEADER, turn->prompt_length);
                 turn->prompt[turn->prompt_length] ← 0;
                 turn->phase ← SUBMITTED;
@@ -650,7 +711,19 @@ Result history_turn(Conversation *conversation, uint64_t wanted, HistoryTurn *tu
         }
         position ← position + length;
     }
-    return turn->request == wanted ? FC_OK : FC_CORRUPT;
+    *cursor ← position;
+    return FC_OK;
+}
+Result history_turn(Conversation *conversation, uint64_t wanted, HistoryTurn *turn) {
+    if (!wanted || wanted > conversation->request || conversation->poisoned) return FC_REJECTED;
+    uint64_t cursor ← 0;
+    do {
+        Result result ← history_next(conversation, &cursor, turn);
+        if (result != FC_OK) return result;
+        if (turn->request == wanted) return FC_OK;
+        if (!turn->request || turn->request > wanted) break;
+    } while (cursor < conversation->journal_end);
+    return FC_CORRUPT;
 }
 Result read_history_window(Conversation *conversation, const HistoryTurn *turn, uint64_t offset,
                            unsigned char *bytes, size_t capacity, size_t *length) {

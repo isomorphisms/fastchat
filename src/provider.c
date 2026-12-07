@@ -398,6 +398,10 @@ static Result conversation_body(ProviderRequestFormat format, const char *model,
     if (!bytes || !capacity) return FC_REJECTED;
     bytes[0] ← 0;
     if (!conversation || conversation->poisoned || conversation->phase != SUBMITTED) return FC_REJECTED;
+    /* A native FC03 request may never silently fall back to the full journal. */
+    if (conversation->prepared_length && (!handoff || handoff->mode != PROVIDER_COMPLETE_PREPARED_CONTEXT
+        || !handoff->outgoing || handoff->outgoing_length != conversation->prepared_length
+        || memcmp(handoff->outgoing, conversation->prepared, conversation->prepared_length))) return FC_REJECTED;
     if (handoff) {
         ProviderHandoff current;
         Result bound ← provider_bind_handoff(conversation, &current);

@@ -2,7 +2,7 @@
 #define FASTCHAT_CONVERSATION_H
 #include <stddef.h>
 #include <stdint.h>
-enum { FC_PROMPT_BYTES ← 1024, FC_WRITE_BYTES ← 4096, FC_BATCH_BYTES ← 16384, FC_VIEW_BYTES ← 4096 };
+enum { FC_PROMPT_BYTES ← 1024, FC_PREPARED_BYTES ← 8191, FC_WRITE_BYTES ← 4096, FC_BATCH_BYTES ← 16384, FC_VIEW_BYTES ← 4096 };
 typedef enum { FC_OK, FC_REJECTED, FC_BACKPRESSURE, FC_STORAGE_ERROR, FC_CORRUPT, FC_INVALID_TEXT, FC_POLICY_ERROR } Result;
 typedef enum { IDLE, SUBMITTED, GENERATING, CANCEL_PENDING, UNCERTAIN, COMPLETED, CANCELLED, FAILED } Phase;
 typedef enum { SUBMIT ← 1, START, PREFIX, COMPLETE, CANCEL_REQUEST, CANCEL_ACK, FAILURE, TRANSPORT_LOSS, RETRY, ATTEMPT_SUBMIT, TOOL } Event;
@@ -34,6 +34,10 @@ typedef struct {
     char prompt[FC_PROMPT_BYTES + 1];
     size_t prompt_length;
     AttemptProvider provider;
+    /* FC03 submission: frozen outgoing text and original route survive retry. */
+    char prepared[FC_PREPARED_BYTES];
+    size_t prepared_length;
+    AttemptProvider prepared_provider;
     int poisoned, recovered_partial, response_started, pending_submission;
     /* Deterministic fault controls; -1 disables the byte budget. */
     int64_t write_budget;
@@ -48,6 +52,7 @@ Result submit_text(Conversation *conversation, const char *text, size_t length);
 Result retry_request(Conversation *conversation);
 Result submit_text_to(Conversation *, const char *, size_t, const AttemptProvider *);
 Result retry_request_to(Conversation *, const AttemptProvider *);
+Result submit_prepared_text_to(Conversation *, const char *, size_t, const AttemptProvider *, const char *, size_t);
 int attempt_provider_valid(const AttemptProvider *);
 Result store_tool_event(Conversation *, uint64_t request, uint64_t attempt, const char *, size_t);
 const char *event_name(Event);
@@ -59,6 +64,8 @@ typedef struct {
     AttemptProvider provider;
 } HistoryTurn;
 Result history_turn(Conversation *, uint64_t request, HistoryTurn *);
+/* Monotone journal walk: initialize cursor to zero; request zero means EOF. */
+Result history_next(Conversation *, uint64_t *cursor, HistoryTurn *);
 Result read_history_window(Conversation *, const HistoryTurn *, uint64_t offset,
                            unsigned char *, size_t capacity, size_t *length);
 Result admit_event(Conversation *conversation, uint64_t request, uint64_t attempt, Event event);
