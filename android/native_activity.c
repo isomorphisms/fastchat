@@ -3,31 +3,62 @@
 #include "fixture_transport.h"
 #include "render_policy.h"
 #include "transport_boundary.h"
+#include "settings.h"
+#include "page_controls.h"
+#include "timeline_projection.h"
+#include "material.h"
 #include <android/input.h>
 #include <android/log.h>
 #include <android/looper.h>
 #include <android/native_activity.h>
 #include <android/native_window_jni.h>
 #include <errno.h>
+#include <dirent.h>
+#include <fcntl.h>
 #include <jni.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/timerfd.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #ifndef FC_SOURCE_REVISION
 #define FC_SOURCE_REVISION "UNBOUND"
 #endif
+#ifndef FC_CANVAS_REFERENCE
+#define FC_CANVAS_REFERENCE 0
+#endif
 
-/* Platform widgets provide the IME. Canvas/Paint consumes a bounded stored
-   window. No application DEX or response-sized allocation is required. */
+/* Framework Views present a bounded stored window and provide the IME.
+   The typed listener DEX dispatches commands to this existing controller;
+   Canvas/Paint remains an explicitly selected comparison lane. */
 typedef struct {
     ANativeActivity *activity;
     ANativeWindow *window;
     AInputQueue *input;
     ALooper *looper;
     jobject composer;
+    jobject composer_manager, composer_layout;
+    jobject native_panel, native_listener, native_status, native_prompt, native_response, native_range, native_send;
+    jobject native_page_buttons[FC_PAGE_BUTTONS];
+    jobject native_history_buttons[3];
+    jobject native_context[FC_CONTEXT_TURNS][3], native_scroll;
+    uint64_t native_context_requests[FC_CONTEXT_TURNS], native_context_focus;
+    int native_scroll_pending;
+    TimelineProjection timeline;
+    unsigned char native_response_bytes[FC_VIEW_BYTES];
+    size_t native_response_length;
+    M3Theme theme;
+    uint64_t native_revision, native_request, native_offset;
+    int composer_attached;
+    jobject settings_panel, settings_layout, settings_fields[6];
+    int settings_visible, settings_attached, configuration_failure, acceptance;
+    uint64_t draft_check_ns;
+    jchar draft_checkpoint[4096];
+    size_t draft_checkpoint_size;
+    int acceptance_pending;
     Conversation conversation;
     FixtureTransport transport;
     TransportBoundary network;
@@ -38,14 +69,28 @@ typedef struct {
     int timer, running, cancel, failure;
     FixtureScenario fixture_scenario;
     unsigned fixture_step;
-    size_t wire_offset, page_count;
-    uint64_t previous_pages[64], began_ns;
+    size_t wire_offset;
+    uint64_t began_ns;
+    FcPageState page;
     uint64_t created_ns, generation_cpu_ns;
-    uint64_t viewport, next_viewport, last_barrier_ns, terminal_ns, first_posted_ns;
+    uint64_t last_barrier_ns, terminal_ns, first_posted_ns;
     float density;
     int width, height, content_bottom;
-    char message[160];
+    float touch_x, touch_y;
+    int touch_down, pressed_button;
+    char message[160], page_notice[80];
 } Presentation;
+enum { UI_PREVIOUS_TURN ← 101, UI_NEXT_TURN, UI_LATEST_TURN, UI_SETUP,
+       UI_SEND, UI_SAVE, UI_CLOSE, UI_PAGE_FIRST ← 201, UI_CONTEXT_FIRST ← 301 };
+
+static void show_settings(Presentation *);
+static void save_settings(Presentation *);
+static void close_settings(Presentation *);
+static void attach_settings(Presentation *);
+static void detach_settings(Presentation *);
+static void persist_draft(Presentation *);
+static void material_present(Presentation *);
+static void material_destroy(Presentation *);
 
 static uint64_t monotonic_ns(void) {
     struct timespec time;
@@ -108,6 +153,49 @@ static jmethodID method(JNIEnv *environment, jobject object, const char *name, c
     (*environment)->DeleteLocalRef(environment, type);
     return result;
 }
+/* Framework controls belong to the Activity's content hierarchy. A separate
+ * application-panel window can be visible while accessibility still exposes
+ * only NativeActivity's empty surface (observed on API34). The Canvas comparison
+ * retains its established window path; neither path changes controller state. */
+static int activity_content_attach(Presentation *p, jobject view) {
+    JNIEnv *e ← p->activity->env;
+    if ((*e)->PushLocalFrame(e, 12) < 0) return 0;
+    jobject content ← (*e)->CallObjectMethod(e, p->activity->clazz,
+        method(e, p->activity->clazz, "findViewById", "(I)Landroid/view/View;"), 0x01020002);
+    jobject parent ← (*e)->CallObjectMethod(e, view, method(e, view, "getParent", "()Landroid/view/ViewParent;"));
+    int attached ← content && parent && (*e)->IsSameObject(e, parent, content);
+    if (content && !parent && !(*e)->ExceptionCheck(e)) {
+        jclass type ← (*e)->FindClass(e, "android/widget/FrameLayout$LayoutParams");
+        jobject layout ← (*e)->NewObject(e, type, (*e)->GetMethodID(e, type, "<init>", "(II)V"), -1, -1);
+        (*e)->CallVoidMethod(e, content, method(e, content, "addView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V"), view, layout);
+        attached ← !(*e)->ExceptionCheck(e);
+    }
+    if (clear_java_failure(p, e)) attached ← 0;
+    (*e)->PopLocalFrame(e, NULL);
+    return attached;
+}
+static void activity_content_detach(Presentation *p, jobject view) {
+    JNIEnv *e ← p->activity->env;
+    if ((*e)->PushLocalFrame(e, 8) < 0) return;
+    jobject parent ← (*e)->CallObjectMethod(e, view, method(e, view, "getParent", "()Landroid/view/ViewParent;"));
+    if (parent && !(*e)->ExceptionCheck(e))
+        (*e)->CallVoidMethod(e, parent, method(e, parent, "removeView", "(Landroid/view/View;)V"), view);
+    clear_java_failure(p, e);
+    (*e)->PopLocalFrame(e, NULL);
+}
+static void bound_editor(JNIEnv *environment, jobject editor, int length) {
+    jclass filter_type ← (*environment)->FindClass(environment, "android/text/InputFilter");
+    jclass limit_type ← (*environment)->FindClass(environment, "android/text/InputFilter$LengthFilter");
+    jobject limit ← (*environment)->NewObject(environment, limit_type,
+        (*environment)->GetMethodID(environment, limit_type, "<init>", "(I)V"), length);
+    jobjectArray filters ← (*environment)->NewObjectArray(environment, 1, filter_type, limit);
+    (*environment)->CallVoidMethod(environment, editor,
+        method(environment, editor, "setFilters", "([Landroid/text/InputFilter;)V"), filters);
+    (*environment)->DeleteLocalRef(environment, filters);
+    (*environment)->DeleteLocalRef(environment, limit);
+    (*environment)->DeleteLocalRef(environment, limit_type);
+    (*environment)->DeleteLocalRef(environment, filter_type);
+}
 static unsigned decode_codepoint(const unsigned char *bytes, size_t *position) {
     unsigned first ← bytes[*position];
     *position ← *position + 1;
@@ -129,10 +217,28 @@ static void draw_line(JNIEnv *environment, jobject canvas, jobject paint, const 
 }
 static size_t draw_bytes(JNIEnv *environment, jobject canvas, jobject paint,
                          const unsigned char *bytes, size_t length, float x, float *y,
-                         float line_height, unsigned columns, float bottom) {
+                         float line_height, unsigned columns, float bottom,
+                         int *fenced, int *logical_line_start) {
     jchar line[256];
     size_t position ← 0;
     while (position < length && *y <= bottom) {
+        int heading ← 0;
+        if (fenced && *logical_line_start) {
+            if (length - position >= 3 && !memcmp(bytes+position, "```", 3)) *fenced ← !*fenced;
+            size_t markers ← 0;
+            while (markers < 6 && position+markers < length && bytes[position+markers] == '#') markers++;
+            heading ← !*fenced && markers && position+markers < length && bytes[position+markers] == ' ';
+        }
+        (*environment)->CallVoidMethod(environment, paint, method(environment, paint, "setFakeBoldText", "(Z)V"), heading ? JNI_TRUE : JNI_FALSE);
+        jclass typeface_type ← (*environment)->FindClass(environment, "android/graphics/Typeface");
+        const char *face ← fenced && *fenced ? "MONOSPACE" : "DEFAULT";
+        jobject typeface ← (*environment)->GetStaticObjectField(environment, typeface_type,
+            (*environment)->GetStaticFieldID(environment, typeface_type, face, "Landroid/graphics/Typeface;"));
+        jobject prior_face ← (*environment)->CallObjectMethod(environment, paint,
+            method(environment, paint, "setTypeface", "(Landroid/graphics/Typeface;)Landroid/graphics/Typeface;"), typeface);
+        if (prior_face) (*environment)->DeleteLocalRef(environment, prior_face);
+        (*environment)->DeleteLocalRef(environment, typeface);
+        (*environment)->DeleteLocalRef(environment, typeface_type);
         size_t units ← 0;
         unsigned cells ← 0;
         size_t line_start ← position;
@@ -142,6 +248,7 @@ static size_t draw_bytes(JNIEnv *environment, jobject canvas, jobject paint,
             unsigned width ← codepoint >= 0x1100 ? 2 : 1;
             if (codepoint != '\n' && cells + width > columns && units) break;
             position ← next;
+            if (logical_line_start) *logical_line_start ← codepoint == '\n';
             if (codepoint == '\n') break;
             if (codepoint == '\r') continue;
             if (codepoint == '\t') codepoint ← ' ';
@@ -159,6 +266,7 @@ static size_t draw_bytes(JNIEnv *environment, jobject canvas, jobject paint,
         draw_line(environment, canvas, paint, line, units, x, *y);
         *y ← *y + line_height;
     }
+    (*environment)->CallVoidMethod(environment, paint, method(environment, paint, "setFakeBoldText", "(Z)V"), JNI_FALSE);
     return position;
 }
 static void draw_label(JNIEnv *environment, jobject canvas, jobject paint, const char *label,
@@ -169,7 +277,94 @@ static void draw_label(JNIEnv *environment, jobject canvas, jobject paint, const
         method(environment, canvas, "drawText", "(Ljava/lang/String;FFLandroid/graphics/Paint;)V"), text, x, y, paint);
     (*environment)->DeleteLocalRef(environment, text);
 }
+/* Android's own selectable TextView supplies handles/copy for the current
+   bounded disk window. It neither loads nor retains the whole response. */
+static void select_page(Presentation *presentation) {
+    unsigned char bytes[FC_VIEW_BYTES];
+    size_t length ← 0;
+    Result result ← presentation->viewed_request
+        ? read_history_window(&presentation->conversation, &presentation->selected_turn,
+                              presentation->page.viewport, bytes, sizeof(bytes), &length)
+        : render_stored_window(&presentation->conversation, presentation->page.viewport,
+                               bytes, sizeof(bytes), &length);
+    if (result != FC_OK || !length) return;
+    uint64_t displayed ← presentation->page.next_viewport - presentation->page.viewport;
+    if (presentation->page.next_viewport > presentation->page.viewport && displayed < length) length ← (size_t)displayed;
+    int valid;
+    if (complete_utf8_prefix(bytes, length, &valid) != length || !valid) {
+        report_problem(presentation, "Stored page has invalid UTF-8"); return;
+    }
+    jchar units[FC_VIEW_BYTES];
+    size_t count ← 0;
+    for (size_t position ← 0; position < length;) {
+        unsigned codepoint ← decode_codepoint(bytes, &position);
+        if (codepoint > 0xffff) {
+            codepoint ← codepoint - 0x10000;
+            units[count++] ← (jchar)(0xd800 | (codepoint >> 10));
+            units[count++] ← (jchar)(0xdc00 | (codepoint & 0x3ff));
+        } else units[count++] ← (jchar)codepoint;
+    }
+    JNIEnv *environment ← presentation->activity->env;
+    if ((*environment)->PushLocalFrame(environment, 24) < 0) return;
+    jclass text_type ← (*environment)->FindClass(environment, "android/widget/TextView");
+    jobject text ← (*environment)->NewObject(environment, text_type,
+        (*environment)->GetMethodID(environment, text_type, "<init>", "(Landroid/content/Context;)V"), presentation->activity->clazz);
+    jstring page ← (*environment)->NewString(environment, units, (jsize)count);
+    (*environment)->CallVoidMethod(environment, text, method(environment, text, "setText", "(Ljava/lang/CharSequence;)V"), page);
+    (*environment)->CallVoidMethod(environment, text, method(environment, text, "setTextIsSelectable", "(Z)V"), JNI_TRUE);
+    (*environment)->CallVoidMethod(environment, text, method(environment, text, "setTextSize", "(F)V"), 18.0);
+    (*environment)->CallVoidMethod(environment, text, method(environment, text, "setPadding", "(IIII)V"), 16, 16, 16, 16);
+    jclass scroll_type ← (*environment)->FindClass(environment, "android/widget/ScrollView");
+    jobject scroll ← (*environment)->NewObject(environment, scroll_type,
+        (*environment)->GetMethodID(environment, scroll_type, "<init>", "(Landroid/content/Context;)V"), presentation->activity->clazz);
+    (*environment)->CallVoidMethod(environment, scroll, method(environment, scroll, "addView", "(Landroid/view/View;)V"), text);
+    jclass builder_type ← (*environment)->FindClass(environment, "android/app/AlertDialog$Builder");
+    jobject builder ← (*environment)->NewObject(environment, builder_type,
+        (*environment)->GetMethodID(environment, builder_type, "<init>", "(Landroid/content/Context;)V"), presentation->activity->clazz);
+    (*environment)->CallObjectMethod(environment, builder, method(environment, builder, "setView", "(Landroid/view/View;)Landroid/app/AlertDialog$Builder;"), scroll);
+    jstring title ← (*environment)->NewStringUTF(environment, "Select and copy this stored page");
+    (*environment)->CallObjectMethod(environment, builder, method(environment, builder, "setTitle", "(Ljava/lang/CharSequence;)Landroid/app/AlertDialog$Builder;"), title);
+    jstring done ← (*environment)->NewStringUTF(environment, "Done");
+    (*environment)->CallObjectMethod(environment, builder, method(environment, builder, "setPositiveButton", "(Ljava/lang/CharSequence;Landroid/content/DialogInterface$OnClickListener;)Landroid/app/AlertDialog$Builder;"), done, NULL);
+    (*environment)->CallObjectMethod(environment, builder, method(environment, builder, "show", "()Landroid/app/AlertDialog;"));
+    clear_java_failure(presentation, environment);
+    (*environment)->PopLocalFrame(environment, NULL);
+}
+static void page_response(Presentation *presentation, int forward) {
+    uint64_t before ← presentation->page.viewport;
+    int moved ← fc_page_step(&presentation->page, forward);
+    if (moved) presentation->page_notice[0] ← 0;
+    else snprintf(presentation->page_notice, sizeof(presentation->page_notice), "%s",
+        forward ? "No newer stored page yet" : "Oldest retained page; use Start for beginning");
+    __android_log_print(ANDROID_LOG_INFO, "FastChat",
+        "page_action=%s moved=%d request=%llu from=%llu to=%llu stored=%llu",
+        forward ? "next" : "previous", moved,
+        (unsigned long long)(presentation->viewed_request ? presentation->viewed_request : presentation->conversation.request),
+        (unsigned long long)before, (unsigned long long)presentation->page.viewport,
+        (unsigned long long)presentation->conversation.extents.committed);
+}
+static void draw_page_button(JNIEnv *environment, jobject canvas, jobject paint,
+                             FcPageRect rect, const char *label, float density, int disabled, int pressed) {
+    if (rect.right <= rect.left) return;
+    (*environment)->CallVoidMethod(environment, paint, method(environment, paint, "setColor", "(I)V"),
+        (jint)(pressed ? CHARCOAL_INTERACTIVE : CHARCOAL_SURFACE));
+    (*environment)->CallVoidMethod(environment, canvas,
+        method(environment, canvas, "drawRoundRect", "(FFFFFFLandroid/graphics/Paint;)V"),
+        rect.left, rect.top, rect.right, rect.bottom, 7*density, 7*density, paint);
+    (*environment)->CallVoidMethod(environment, paint, method(environment, paint, "setColor", "(I)V"),
+        (jint)(disabled ? CHARCOAL_DISABLED : CHARCOAL_TEXT));
+    (*environment)->CallVoidMethod(environment, paint, method(environment, paint, "setTextSize", "(F)V"), 14*density);
+    jstring text ← (*environment)->NewStringUTF(environment, label);
+    float label_width ← (*environment)->CallFloatMethod(environment, paint,
+        method(environment, paint, "measureText", "(Ljava/lang/String;)F"), text);
+    (*environment)->CallVoidMethod(environment, canvas,
+        method(environment, canvas, "drawText", "(Ljava/lang/String;FFLandroid/graphics/Paint;)V"),
+        text, (rect.left + rect.right - label_width)/2,
+        rect.top + (FC_PAGE_BAR_HEIGHT_DP/2 + 5)*density, paint);
+    (*environment)->DeleteLocalRef(environment, text);
+}
 static void present_stored_response(Presentation *presentation) {
+    if (!FC_CANVAS_REFERENCE) { material_present(presentation); return; }
     if (!presentation->window) return;
     JNIEnv *environment ← presentation->activity->env;
     if ((*environment)->PushLocalFrame(environment, 64) < 0) return;
@@ -185,11 +380,23 @@ static void present_stored_response(Presentation *presentation) {
     float density ← presentation->density;
     int bottom ← presentation->content_bottom > 0 && presentation->content_bottom < presentation->height
         ? presentation->content_bottom : presentation->height;
-    (*environment)->CallVoidMethod(environment, canvas, method(environment, canvas, "drawColor", "(I)V"), (jint)0xfff6f2e9);
+    (*environment)->CallVoidMethod(environment, canvas, method(environment, canvas, "drawColor", "(I)V"), (jint)CHARCOAL_BACKGROUND);
     jclass paint_type ← (*environment)->FindClass(environment, "android/graphics/Paint");
     jobject paint ← (*environment)->NewObject(environment, paint_type,
         (*environment)->GetMethodID(environment, paint_type, "<init>", "(I)V"), 1);
-    (*environment)->CallVoidMethod(environment, paint, method(environment, paint, "setColor", "(I)V"), (jint)0xff24282b);
+    (*environment)->CallVoidMethod(environment, paint, method(environment, paint, "setColor", "(I)V"), (jint)CHARCOAL_TEXT);
+    if (presentation->settings_visible) {
+        draw_label(environment, canvas, paint, "Provider setup | API access", 16*density, 28*density, 18*density);
+        draw_label(environment, canvas, paint, "Use your provider's API key and model name.", 16*density, 52*density, 13*density);
+        draw_label(environment, canvas, paint, "Save                         Back", 16*density, 82*density, 18*density);
+        if (presentation->message[0]) draw_label(environment, canvas, paint, presentation->message,
+            16*density, 106*density, 12*density);
+        (*environment)->CallVoidMethod(environment, surface,
+            method(environment, surface, "unlockCanvasAndPost", "(Landroid/graphics/Canvas;)V"), canvas);
+        clear_java_failure(presentation, environment);
+        (*environment)->PopLocalFrame(environment, NULL);
+        return;
+    }
     HistoryTurn selected ← presentation->selected_turn;
     uint64_t selected_request ← presentation->viewed_request ? presentation->viewed_request : presentation->conversation.request;
     Result selected_result ← selected_request ? FC_OK : FC_REJECTED;
@@ -198,44 +405,83 @@ static void present_stored_response(Presentation *presentation) {
         memcpy(selected.prompt, presentation->conversation.prompt, selected.prompt_length);
         selected.attempt ← presentation->conversation.attempt;
         selected.phase ← presentation->conversation.phase;
+        selected.provider ← presentation->conversation.provider;
     }
     char heading[160];
-    snprintf(heading, sizeof(heading), "FastChat %s | request %llu / attempt %llu",
-        renderer_follows_prefixes() ? "live disk" : "disk first",
-        (unsigned long long)selected_request, (unsigned long long)selected.attempt);
+    snprintf(heading, sizeof(heading), "FastChat | %s",
+        !selected_request ? (presentation->configuration_failure ? "provider setup required"
+            : presentation->http2 ? presentation->model : "test responder (no model configured)")
+        : selected.provider.backend == PROVIDER_FIXTURE ? "test responder"
+        : selected.provider.backend == PROVIDER_UNRECORDED ? "provider not recorded"
+        : selected.provider.model);
     draw_label(environment, canvas, paint, heading, 16*density, 28*density, 14*density);
     draw_label(environment, canvas, paint, phase_name(selected.phase), 16*density, 52*density, 16*density);
+    if (!presentation->acceptance) draw_label(environment, canvas, paint, "Setup",
+        presentation->width - 76*density, 52*density, 16*density);
     draw_label(environment, canvas, paint, "Older turn       Newer turn       Latest", 16*density, 82*density, 15*density);
-    draw_label(environment, canvas, paint, "Previous page     Next page     Beginning", 16*density, 106*density, 15*density);
-    float y ← 140*density;
+    float y ← (FC_PAGE_BAR_TOP_DP + FC_PAGE_BAR_HEIGHT_DP + 20)*density;
     unsigned columns ← (unsigned)((presentation->width - 32*density) ÷ (11*density));
     if (columns < 8) columns ← 8;
     (*environment)->CallVoidMethod(environment, paint, method(environment, paint, "setTextSize", "(F)V"), 18*density);
     if (selected_result == FC_OK && selected.prompt_length) {
         draw_bytes(environment, canvas, paint, (const unsigned char *)selected.prompt,
-                   selected.prompt_length, 16*density, &y, 24*density, columns, 186*density);
+                   selected.prompt_length, 16*density, &y, 24*density, columns, y + 46*density, NULL, NULL);
         y ← y + 12*density;
     }
     unsigned char bytes[FC_VIEW_BYTES];
     size_t length;
     int posted_text ← 0;
     Result read ← selected_result == FC_OK && selected_request != presentation->conversation.request
-        ? read_history_window(&presentation->conversation, &selected, presentation->viewport, bytes, sizeof(bytes), &length)
-        : render_stored_window(&presentation->conversation, presentation->viewport, bytes, sizeof(bytes), &length);
+        ? read_history_window(&presentation->conversation, &selected, presentation->page.viewport, bytes, sizeof(bytes), &length)
+        : render_stored_window(&presentation->conversation, presentation->page.viewport, bytes, sizeof(bytes), &length);
+    presentation->page.next_page_available ← 0;
+    presentation->page.next_viewport ← presentation->page.viewport;
     if (read != FC_OK) report_problem(presentation, "Stored text cannot be displayed");
     else if (length) {
+        presentation->page.next_fenced ← presentation->page.fenced;
+        presentation->page.next_line_start ← presentation->page.line_start;
         size_t displayed ← draw_bytes(environment, canvas, paint, bytes, length, 16*density, &y,
-                                      24*density, columns, bottom - 112*density);
-        presentation->next_viewport ← presentation->viewport + displayed;
+                                      24*density, columns, bottom - 146*density,
+                                      &presentation->page.next_fenced, &presentation->page.next_line_start);
+        presentation->page.next_viewport ← presentation->page.viewport + displayed;
         posted_text ← displayed > 0;
+        if (displayed && displayed < length) presentation->page.next_page_available ← 1;
+        else if (displayed && response_page_follows(&presentation->conversation,
+                selected_request != presentation->conversation.request ? &selected : NULL,
+                presentation->page.next_viewport, &presentation->page.next_page_available) != FC_OK)
+            report_problem(presentation, "Next stored page cannot be read");
     } else {
-        presentation->next_viewport ← presentation->viewport;
         draw_label(environment, canvas, paint, presentation->conversation.phase == UNCERTAIN
-            ? "Remote outcome unknown. Send retries this request."
-            : "The deterministic fixture is ready.", 16*density, y, 15*density);
+            ? "Remote outcome unknown. Retry repeats this request."
+            : presentation->http2 ? "Ready for a model response." : "Test responder ready.", 16*density, y, 15*density);
     }
-    if (presentation->message[0]) draw_label(environment, canvas, paint, presentation->message,
-        16*density, bottom - 86*density, 13*density);
+    static const char *page_labels[FC_PAGE_BUTTONS] ← { "Previous", "Next", "Start", "Copy" };
+    for (int button ← 0; button < FC_PAGE_BUTTONS; button++) {
+        int disabled ← (button == FC_PAGE_PREVIOUS && !presentation->page.page_count)
+            || (button == FC_PAGE_NEXT && !presentation->page.next_page_available)
+            || (button == FC_PAGE_START && !presentation->page.viewport)
+            || (button == FC_PAGE_COPY && !posted_text);
+        draw_page_button(environment, canvas, paint,
+            fc_page_rect(presentation->width, density, button), page_labels[button],
+            density, disabled, presentation->pressed_button == button);
+    }
+    (*environment)->CallVoidMethod(environment, paint, method(environment, paint, "setColor", "(I)V"), (jint)CHARCOAL_TEXT);
+    if (presentation->message[0])
+        draw_label(environment, canvas, paint, presentation->message, 16*density, bottom - 112*density, 13*density);
+    if (presentation->page_notice[0] && !presentation->page.next_page_available)
+        draw_label(environment, canvas, paint, presentation->page_notice,
+                   16*density, bottom - 95*density, 13*density);
+    else if (presentation->page.next_page_available) presentation->page_notice[0] ← 0;
+    char range[120];
+    if (posted_text)
+        snprintf(range, sizeof(range), "Page %llu | bytes %llu-%llu%s",
+                 (unsigned long long)(presentation->page.page_index + 1),
+                 (unsigned long long)(presentation->page.viewport + 1),
+                 (unsigned long long)presentation->page.next_viewport,
+                 presentation->page.next_page_available ? "" : " | End of stored text");
+    else snprintf(range, sizeof(range), "Page %llu | no stored text",
+                  (unsigned long long)(presentation->page.page_index + 1));
+    draw_label(environment, canvas, paint, range, 16*density, bottom - 78*density, 13*density);
     draw_label(environment, canvas, paint, presentation->running ? "Stop" : presentation->conversation.phase == UNCERTAIN ? "Retry" : "Send",
                presentation->width - 88*density, bottom - 26*density, 19*density);
     (*environment)->CallVoidMethod(environment, surface,
@@ -246,6 +492,7 @@ static void present_stored_response(Presentation *presentation) {
         presentation->first_posted_ns ← monotonic_ns();
         if (presentation->began_ns) __android_log_print(ANDROID_LOG_INFO, "FastChat", "first_posted_ns=%llu",
             (unsigned long long)(presentation->first_posted_ns - presentation->began_ns));
+        if (presentation->began_ns) log_measurements(presentation);
     }
     if (posted && presentation->terminal_ns && presentation->conversation.phase == COMPLETED) {
         __android_log_print(ANDROID_LOG_INFO, "FastChat", "terminal_to_completed_post_ns=%llu request=%llu attempt=%llu",
@@ -253,6 +500,60 @@ static void present_stored_response(Presentation *presentation) {
             (unsigned long long)presentation->conversation.request, (unsigned long long)presentation->conversation.attempt);
         presentation->terminal_ns ← 0;
         log_measurements(presentation);
+    }
+    (*environment)->PopLocalFrame(environment, NULL);
+}
+/* The framework lane releases NativeActivity's surface/input claims before
+   Decor attachment. Its controls then use the actual Activity ViewRoot. The
+   Canvas comparison retains native ownership and its attached editor panel. */
+static void detach_composer(Presentation *presentation) {
+    if (!presentation->composer_attached) return;
+    if (presentation->native_panel) {
+        activity_content_detach(presentation, presentation->native_panel);
+        presentation->composer_attached ← 0;
+        return;
+    }
+    JNIEnv *environment ← presentation->activity->env;
+    (*environment)->CallVoidMethod(environment, presentation->composer_manager,
+        method(environment, presentation->composer_manager, "removeViewImmediate", "(Landroid/view/View;)V"),
+        presentation->native_panel ? presentation->native_panel : presentation->composer);
+    clear_java_failure(presentation, environment);
+    presentation->composer_attached ← 0;
+}
+static void attach_composer(Presentation *presentation) {
+    if (presentation->settings_visible) { attach_settings(presentation); return; }
+    if (!FC_CANVAS_REFERENCE && !presentation->native_panel) return;
+    if (!presentation->composer || presentation->composer_attached) return;
+    if (presentation->native_panel) {
+        presentation->composer_attached ← activity_content_attach(presentation, presentation->native_panel);
+        if (presentation->composer_attached)
+            __android_log_print(ANDROID_LOG_INFO, "FastChat", "composer_layer=activity-content");
+        return;
+    }
+    if (!presentation->window) return;
+    JNIEnv *environment ← presentation->activity->env;
+    if ((*environment)->PushLocalFrame(environment, 12) < 0) return;
+    jobject activity ← presentation->activity->clazz;
+    jobject window ← (*environment)->CallObjectMethod(environment, activity, method(environment, activity, "getWindow", "()Landroid/view/Window;"));
+    jobject decor ← (*environment)->CallObjectMethod(environment, window, method(environment, window, "getDecorView", "()Landroid/view/View;"));
+    jobject token ← (*environment)->CallObjectMethod(environment, decor, method(environment, decor, "getWindowToken", "()Landroid/os/IBinder;"));
+    if (!clear_java_failure(presentation, environment) && token) {
+        int width ← (*environment)->CallIntMethod(environment, decor, method(environment, decor, "getWidth", "()I"));
+        int available ← presentation->native_panel ? width : width - (int)(104*presentation->density);
+        if (available > 0) {
+            jclass layout_type ← (*environment)->GetObjectClass(environment, presentation->composer_layout);
+            (*environment)->SetObjectField(environment, presentation->composer_layout,
+                (*environment)->GetFieldID(environment, layout_type, "token", "Landroid/os/IBinder;"), token);
+            (*environment)->SetIntField(environment, presentation->composer_layout,
+                (*environment)->GetFieldID(environment, layout_type, "width", "I"), available);
+            (*environment)->CallVoidMethod(environment, presentation->composer_manager,
+                method(environment, presentation->composer_manager, "addView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V"),
+                presentation->native_panel ? presentation->native_panel : presentation->composer, presentation->composer_layout);
+            if (!clear_java_failure(presentation, environment)) {
+                presentation->composer_attached ← 1;
+                __android_log_print(ANDROID_LOG_INFO, "FastChat", "composer_layer=attached width=%d height=%d", available, (int)(64*presentation->density));
+            }
+        }
     }
     (*environment)->PopLocalFrame(environment, NULL);
 }
@@ -270,34 +571,55 @@ static void create_composer(Presentation *presentation) {
     jclass edit_type ← (*environment)->FindClass(environment, "android/widget/EditText");
     jobject edit ← (*environment)->NewObject(environment, edit_type,
         (*environment)->GetMethodID(environment, edit_type, "<init>", "(Landroid/content/Context;)V"), activity);
-    (*environment)->CallVoidMethod(environment, edit, method(environment, edit, "setSingleLine", "(Z)V"), JNI_TRUE);
+    bound_editor(environment, edit, 4096);
+    (*environment)->CallVoidMethod(environment, edit, method(environment, edit, "setInputType", "(I)V"), 0x20001); /* text + multiline */
+    (*environment)->CallVoidMethod(environment, edit, method(environment, edit, "setFocusableInTouchMode", "(Z)V"), JNI_TRUE);
+    (*environment)->CallVoidMethod(environment, edit, method(environment, edit, "setMinLines", "(I)V"), 1);
+    (*environment)->CallVoidMethod(environment, edit, method(environment, edit, "setMaxLines", "(I)V"), 3);
+    (*environment)->CallVoidMethod(environment, edit, method(environment, edit, "setImeOptions", "(I)V"), 0x10000000); /* no fullscreen extraction */
     (*environment)->CallVoidMethod(environment, edit, method(environment, edit, "setTextSize", "(F)V"), 18.0);
-    (*environment)->CallVoidMethod(environment, edit, method(environment, edit, "setTextColor", "(I)V"), (jint)0xff24282b);
-    (*environment)->CallVoidMethod(environment, edit, method(environment, edit, "setBackgroundColor", "(I)V"), (jint)0xffe4e6df);
-    jstring hint ← (*environment)->NewStringUTF(environment, "Message (:long, :lost, :fail fixtures)");
+    (*environment)->CallVoidMethod(environment, edit, method(environment, edit, "setTextColor", "(I)V"), (jint)CHARCOAL_TEXT);
+    (*environment)->CallVoidMethod(environment, edit, method(environment, edit, "setBackgroundColor", "(I)V"), (jint)CHARCOAL_SURFACE);
+    jstring hint ← (*environment)->NewStringUTF(environment, "Message");
     (*environment)->CallVoidMethod(environment, edit, method(environment, edit, "setHint", "(Ljava/lang/CharSequence;)V"), hint);
-    jclass layout_type ← (*environment)->FindClass(environment, "android/widget/FrameLayout$LayoutParams");
+    jclass layout_type ← (*environment)->FindClass(environment, "android/view/WindowManager$LayoutParams");
     jobject layout ← (*environment)->NewObject(environment, layout_type,
-        (*environment)->GetMethodID(environment, layout_type, "<init>", "(III)V"), -1,
-        (int)(64*presentation->density), 80); /* Gravity.BOTTOM */
+        (*environment)->GetMethodID(environment, layout_type, "<init>", "(IIIII)V"), 1,
+        (int)(64*presentation->density), 1000, 32, -3); /* application panel, NOT_TOUCH_MODAL, translucent */
     (*environment)->SetIntField(environment, layout,
-        (*environment)->GetFieldID(environment, layout_type, "rightMargin", "I"), (int)(104*presentation->density));
+        (*environment)->GetFieldID(environment, layout_type, "gravity", "I"), 83); /* BOTTOM | LEFT */
+    (*environment)->SetIntField(environment, layout,
+        (*environment)->GetFieldID(environment, layout_type, "softInputMode", "I"), 16); /* ADJUST_RESIZE */
     jobject window ← (*environment)->CallObjectMethod(environment, activity, method(environment, activity, "getWindow", "()Landroid/view/Window;"));
     (*environment)->CallVoidMethod(environment, window, method(environment, window, "setSoftInputMode", "(I)V"), 16);
-    jobject decor ← (*environment)->CallObjectMethod(environment, window, method(environment, window, "getDecorView", "()Landroid/view/View;"));
-    (*environment)->CallVoidMethod(environment, decor, method(environment, decor, "addView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V"), edit, layout);
-    if (!clear_java_failure(presentation, environment)) presentation->composer ← (*environment)->NewGlobalRef(environment, edit);
+    jobject manager ← (*environment)->CallObjectMethod(environment, window,
+        method(environment, window, "getWindowManager", "()Landroid/view/WindowManager;"));
+    if (!clear_java_failure(presentation, environment) && manager) {
+        presentation->composer ← (*environment)->NewGlobalRef(environment, edit);
+        presentation->composer_layout ← (*environment)->NewGlobalRef(environment, layout);
+        presentation->composer_manager ← (*environment)->NewGlobalRef(environment, manager);
+    }
     (*environment)->PopLocalFrame(environment, NULL);
 }
-static Result submit_composer(Presentation *presentation) {
-    if (!presentation->composer) return FC_REJECTED;
+static Result selected_provider(Presentation *presentation, AttemptProvider *provider) {
+    if (presentation->http2)
+        return transport_boundary_provider(&presentation->network, presentation->model, presentation->provider_path, provider);
+    memset(provider, 0, sizeof(*provider));
+    provider->backend ← PROVIDER_FIXTURE;
+    return FC_OK;
+}
+static Result editor_bytes(Presentation *presentation, jobject editor, char *bytes, size_t capacity, size_t *written) {
+    *written ← 0;
     JNIEnv *environment ← presentation->activity->env;
-    jobject editable ← (*environment)->CallObjectMethod(environment, presentation->composer,
-        method(environment, presentation->composer, "getText", "()Landroid/text/Editable;"));
+    jobject editable ← (*environment)->CallObjectMethod(environment, editor,
+        method(environment, editor, "getText", "()Landroid/text/Editable;"));
+    if (clear_java_failure(presentation, environment) || !editable) return FC_REJECTED;
     jstring text ← (*environment)->CallObjectMethod(environment, editable, method(environment, editable, "toString", "()Ljava/lang/String;"));
+    if (clear_java_failure(presentation, environment) || !text) {
+        (*environment)->DeleteLocalRef(environment, editable); return FC_REJECTED;
+    }
     const jchar *units ← (*environment)->GetStringChars(environment, text, NULL);
     jsize count ← (*environment)->GetStringLength(environment, text);
-    char bytes[FC_PROMPT_BYTES];
     size_t length ← 0;
     Result result ← FC_OK;
     if (!units) result ← FC_REJECTED;
@@ -309,7 +631,7 @@ static Result submit_composer(Presentation *presentation) {
             codepoint ← 0x10000 + ((codepoint - 0xd800) << 10) + units[index] - 0xdc00;
         } else if (codepoint >= 0xdc00 && codepoint <= 0xdfff) { result ← FC_INVALID_TEXT; break; }
         unsigned width ← codepoint < 0x80 ? 1 : codepoint < 0x800 ? 2 : codepoint < 0x10000 ? 3 : 4;
-        if (length + width > sizeof(bytes)) { result ← FC_REJECTED; break; }
+        if (length + width > capacity) { result ← FC_REJECTED; break; }
         if (width == 1) bytes[length] ← (char)codepoint;
         else {
             bytes[length] ← (char)((width == 2 ? 0xc0 : width == 3 ? 0xe0 : 0xf0) | (codepoint >> (6*(width-1))));
@@ -319,20 +641,48 @@ static Result submit_composer(Presentation *presentation) {
         length ← length + width;
     }
     if (units) (*environment)->ReleaseStringChars(environment, text, units);
-    if (result == FC_OK) result ← submit_text(&presentation->conversation, bytes, length);
     (*environment)->DeleteLocalRef(environment, text);
     (*environment)->DeleteLocalRef(environment, editable);
+    if (clear_java_failure(presentation, environment)) result ← FC_REJECTED;
+    if (result == FC_OK) *written ← length;
+    return result;
+}
+static Result submit_composer(Presentation *presentation) {
+    if (!presentation->composer || !presentation->composer_attached) {
+        report_problem(presentation, "Message input unavailable"); return FC_REJECTED;
+    }
+    JNIEnv *environment ← presentation->activity->env;
+    char bytes[FC_PROMPT_BYTES];
+    size_t length;
+    Result result ← editor_bytes(presentation, presentation->composer, bytes, sizeof(bytes), &length);
+    if (result == FC_REJECTED) report_problem(presentation, "Message exceeds 1024 UTF-8 bytes");
+    if (result == FC_INVALID_TEXT) report_problem(presentation, "Message contains invalid Unicode");
+    if (result == FC_OK && !length) {
+        report_problem(presentation, "Type a message first"); result ← FC_REJECTED;
+    }
+    AttemptProvider provider;
+    if (result == FC_OK) result ← selected_provider(presentation, &provider);
+    if (result == FC_OK) result ← submit_text_to(&presentation->conversation, bytes, length, &provider);
     if (result == FC_OK) {
         jstring empty ← (*environment)->NewStringUTF(environment, "");
         (*environment)->CallVoidMethod(environment, presentation->composer,
             method(environment, presentation->composer, "setText", "(Ljava/lang/CharSequence;)V"), empty);
         (*environment)->DeleteLocalRef(environment, empty);
+        persist_draft(presentation);
     }
     return result;
 }
 static void send_or_cancel(Presentation *presentation) {
     if (presentation->failure || presentation->timer < 0) return;
+    if (presentation->configuration_failure || presentation->settings_visible) {
+        report_problem(presentation, "Open Setup to configure the provider"); return;
+    }
+    presentation->message[0] ← 0;
     ComposerAction action;
+    AttemptProvider provider;
+    if (selected_provider(presentation, &provider) != FC_OK) {
+        report_problem(presentation, "Provider profile is invalid"); return;
+    }
     if (policy_composer_action(presentation->conversation.phase, presentation->running, &action) != FC_OK) {
         presentation->failure ← 1;
         report_problem(presentation, "Policy unavailable: submission disabled");
@@ -345,15 +695,15 @@ static void send_or_cancel(Presentation *presentation) {
             if (presentation->http2 && transport_boundary_cancel(&presentation->network) != FC_OK)
                 report_problem(presentation, "Cancellation transport unavailable; outcome remains pending");
         }
-    } else if ((action == POLICY_RETRY ? retry_request(&presentation->conversation) :
+    } else if ((action == POLICY_RETRY ? retry_request_to(&presentation->conversation, &provider) :
                 action == POLICY_SUBMIT ? submit_composer(presentation) : FC_REJECTED) == FC_OK) {
-        presentation->viewport ← 0;
+        fc_page_reset(&presentation->page);
+        presentation->page_notice[0] ← 0;
         presentation->viewed_request ← 0;
         presentation->first_posted_ns ← 0;
         presentation->terminal_ns ← 0;
         presentation->fixture_step ← 0;
         presentation->wire_offset ← 0;
-        presentation->page_count ← 0;
         presentation->began_ns ← monotonic_ns();
         presentation->generation_cpu_ns ← process_cpu_ns();
         if (!presentation->http2 && policy_fixture_scenario(presentation->conversation.prompt, presentation->conversation.prompt_length,
@@ -369,11 +719,13 @@ static void send_or_cancel(Presentation *presentation) {
         presentation->last_barrier_ns ← monotonic_ns();
         fixture_transport_open(&presentation->transport, &presentation->conversation);
         if (presentation->http2 && transport_boundary_send(&presentation->network, presentation->model, presentation->provider_path) != FC_OK) {
-            admit_event(&presentation->conversation, presentation->conversation.request, presentation->conversation.attempt, TRANSPORT_LOSS);
+            /* Request adaptation refused before fc_submit. It is a known local
+               refusal, not an unknown remote outcome and not a retry trigger. */
+            admit_event(&presentation->conversation, presentation->conversation.request, presentation->conversation.attempt, FAILURE);
             presentation->running ← 0;
-            report_problem(presentation, "Transport submission unavailable; outcome uncertain");
+            report_problem(presentation, "Model request not sent: context or profile unavailable");
         }
-    } else report_problem(presentation, "Message rejected (empty, too long, or active request)");
+    } else if (!presentation->message[0]) report_problem(presentation, "Request could not be submitted; see FastChat log");
     present_stored_response(presentation);
 }
 static int on_input(int descriptor, int events, void *context) {
@@ -383,41 +735,108 @@ static int on_input(int descriptor, int events, void *context) {
     while (AInputQueue_getEvent(presentation->input, &event) >= 0) {
         if (AInputQueue_preDispatchEvent(presentation->input, event)) continue;
         int handled ← 0;
-        if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_MOTION &&
-            (AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK) == AMOTION_EVENT_ACTION_UP) {
-            float x ← AMotionEvent_getX(event, 0), y ← AMotionEvent_getY(event, 0);
-            int bottom ← presentation->content_bottom > 0 ? presentation->content_bottom : presentation->height;
-            if (y > bottom - 72*presentation->density && x > presentation->width - 104*presentation->density) {
-                send_or_cancel(presentation); handled ← 1;
-            } else if (y > 60*presentation->density && y < 90*presentation->density) {
-                uint64_t selected ← presentation->viewed_request ? presentation->viewed_request : presentation->conversation.request;
-                if (x < presentation->width÷3 && selected > 1) presentation->viewed_request ← selected - 1;
-                else if (x < 2*presentation->width÷3 && selected < presentation->conversation.request) presentation->viewed_request ← selected + 1;
-                else if (x >= 2*presentation->width÷3) presentation->viewed_request ← 0;
-                if (presentation->viewed_request && history_turn(&presentation->conversation,
-                    presentation->viewed_request, &presentation->selected_turn) != FC_OK) {
-                    presentation->viewed_request ← 0;
-                    report_problem(presentation, "Stored history cannot be selected");
-                }
-                presentation->viewport ← 0;
-                presentation->page_count ← 0;
-                present_stored_response(presentation); handled ← 1;
-            } else if (y >= 90*presentation->density && y < 120*presentation->density) {
-                if (x < presentation->width÷3) {
-                    if (presentation->page_count) {
-                        presentation->page_count ← presentation->page_count - 1;
-                        presentation->viewport ← presentation->previous_pages[presentation->page_count];
-                    } else presentation->viewport ← 0;
-                } else if (x < 2*presentation->width÷3 && presentation->next_viewport > presentation->viewport) {
-                    if (presentation->page_count == 64) {
-                        memmove(presentation->previous_pages, presentation->previous_pages+1, 63*sizeof(uint64_t));
-                        presentation->page_count ← 63;
+        if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_MOTION) {
+            int action ← AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK;
+            if (action == AMOTION_EVENT_ACTION_DOWN) {
+                presentation->touch_x ← AMotionEvent_getX(event, 0);
+                presentation->touch_y ← AMotionEvent_getY(event, 0);
+                presentation->touch_down ← 1;
+                presentation->pressed_button ← presentation->settings_visible ? FC_PAGE_NONE :
+                    fc_page_hit(presentation->width, presentation->density, presentation->touch_x, presentation->touch_y);
+                int bottom ← presentation->content_bottom > 0 ? presentation->content_bottom : presentation->height;
+                handled ← presentation->pressed_button != FC_PAGE_NONE ||
+                    (presentation->touch_y >= FC_PAGE_BAR_TOP_DP*presentation->density &&
+                     presentation->touch_y < bottom - 112*presentation->density);
+                if (presentation->pressed_button != FC_PAGE_NONE) present_stored_response(presentation);
+            } else if (action == AMOTION_EVENT_ACTION_MOVE && presentation->touch_down) {
+                int origin ← fc_page_hit(presentation->width, presentation->density,
+                                         presentation->touch_x, presentation->touch_y);
+                if (origin != FC_PAGE_NONE) {
+                    int current ← fc_page_hit(presentation->width, presentation->density,
+                                              AMotionEvent_getX(event, 0), AMotionEvent_getY(event, 0));
+                    int active ← current == origin ? origin : FC_PAGE_NONE;
+                    if (active != presentation->pressed_button) {
+                        presentation->pressed_button ← active;
+                        present_stored_response(presentation);
                     }
-                    presentation->previous_pages[presentation->page_count] ← presentation->viewport;
-                    presentation->page_count ← presentation->page_count + 1;
-                    presentation->viewport ← presentation->next_viewport;
-                } else if (x >= 2*presentation->width÷3) { presentation->viewport ← 0; presentation->page_count ← 0; }
-                present_stored_response(presentation); handled ← 1;
+                    handled ← 1;
+                }
+            } else if (action == AMOTION_EVENT_ACTION_CANCEL) {
+                int pressed ← presentation->pressed_button;
+                presentation->touch_down ← 0;
+                presentation->pressed_button ← FC_PAGE_NONE;
+                if (pressed != FC_PAGE_NONE) { present_stored_response(presentation); handled ← 1; }
+            } else if (action == AMOTION_EVENT_ACTION_UP) {
+                float x ← AMotionEvent_getX(event, 0), y ← AMotionEvent_getY(event, 0);
+                int bottom ← presentation->content_bottom > 0 ? presentation->content_bottom : presentation->height;
+                float vertical ← y - presentation->touch_y, horizontal ← x - presentation->touch_x;
+                int from_button ← fc_page_hit(presentation->width, presentation->density,
+                                               presentation->touch_x, presentation->touch_y);
+                int to_button ← fc_page_hit(presentation->width, presentation->density, x, y);
+                int tapped_button ← presentation->touch_down && from_button == to_button &&
+                    to_button != FC_PAGE_NONE &&
+                    vertical*vertical + horizontal*horizontal <= 256*presentation->density*presentation->density;
+                int was_pressed ← presentation->pressed_button != FC_PAGE_NONE;
+                presentation->pressed_button ← FC_PAGE_NONE;
+                if (presentation->settings_visible) {
+                    if (y >= 60*presentation->density && y < 94*presentation->density) {
+                        if (x < presentation->width÷2) save_settings(presentation);
+                        else close_settings(presentation);
+                    }
+                    handled ← 1;
+                } else if (presentation->touch_down && !presentation->acceptance &&
+                           y >= 30*presentation->density && y < 60*presentation->density &&
+                           x > presentation->width - 96*presentation->density) {
+                    show_settings(presentation); handled ← 1;
+                } else if (presentation->touch_down &&
+                           presentation->touch_y >= (FC_PAGE_BAR_TOP_DP + FC_PAGE_BAR_HEIGHT_DP)*presentation->density &&
+                           presentation->touch_y < bottom - 112*presentation->density &&
+                           (vertical > 48*presentation->density || vertical < -48*presentation->density) &&
+                           vertical*vertical > horizontal*horizontal) {
+                    page_response(presentation, vertical < 0);
+                    present_stored_response(presentation); handled ← 1;
+                } else if (presentation->touch_down &&
+                           (vertical*vertical + horizontal*horizontal > 256*presentation->density*presentation->density)) {
+                    handled ← 1; /* No drag activates the toolbar or Send. */
+                } else if (from_button != FC_PAGE_NONE || to_button != FC_PAGE_NONE) {
+                    if (tapped_button) {
+                        if (to_button == FC_PAGE_PREVIOUS) page_response(presentation, 0);
+                        else if (to_button == FC_PAGE_NEXT) page_response(presentation, 1);
+                        else if (to_button == FC_PAGE_START) {
+                            int moved ← fc_page_start(&presentation->page);
+                            presentation->page_notice[0] ← 0;
+                            if (!moved) snprintf(presentation->page_notice, sizeof(presentation->page_notice),
+                                                 "Already at beginning");
+                            __android_log_print(ANDROID_LOG_INFO, "FastChat",
+                                "page_action=start moved=%d request=%llu", moved,
+                                (unsigned long long)(presentation->viewed_request ?
+                                    presentation->viewed_request : presentation->conversation.request));
+                        } else select_page(presentation);
+                    }
+                    present_stored_response(presentation); handled ← 1;
+                } else if (presentation->touch_down &&
+                           y > bottom - 72*presentation->density &&
+                           x > presentation->width - 104*presentation->density) {
+                    send_or_cancel(presentation); handled ← 1;
+                } else if (presentation->touch_down &&
+                           y > 60*presentation->density && y < FC_PAGE_BAR_TOP_DP*presentation->density) {
+                    uint64_t selected ← presentation->viewed_request ?
+                        presentation->viewed_request : presentation->conversation.request;
+                    if (x < presentation->width÷3 && selected > 1) presentation->viewed_request ← selected - 1;
+                    else if (x < 2*presentation->width÷3 && selected < presentation->conversation.request)
+                        presentation->viewed_request ← selected + 1;
+                    else if (x >= 2*presentation->width÷3) presentation->viewed_request ← 0;
+                    if (presentation->viewed_request && history_turn(&presentation->conversation,
+                        presentation->viewed_request, &presentation->selected_turn) != FC_OK) {
+                        presentation->viewed_request ← 0;
+                        report_problem(presentation, "Stored history cannot be selected");
+                    }
+                    fc_page_reset(&presentation->page);
+                    presentation->page_notice[0] ← 0;
+                    present_stored_response(presentation); handled ← 1;
+                }
+                presentation->touch_down ← 0;
+                if (was_pressed && !handled) present_stored_response(presentation);
             }
         }
         AInputQueue_finishEvent(presentation->input, event, handled);
@@ -427,9 +846,21 @@ static int on_input(int descriptor, int events, void *context) {
 static int on_tick(int descriptor, int events, void *context) {
     (void)events;
     Presentation *presentation ← context;
+    if (presentation->acceptance_pending && presentation->composer_attached) {
+        presentation->acceptance_pending ← 0;
+        send_or_cancel(presentation);
+    }
     uint64_t ticks;
     if (read(descriptor, &ticks, sizeof(ticks)) != sizeof(ticks)) return 1;
-    if (!presentation->running) return 1;
+    uint64_t draft_now ← monotonic_ns();
+    if (draft_now - presentation->draft_check_ns >= 1000000000u) {
+        presentation->draft_check_ns ← draft_now;
+        persist_draft(presentation);
+    }
+    if (!presentation->running) {
+        if (!FC_CANVAS_REFERENCE) material_present(presentation);
+        return 1;
+    }
     Result result ← FC_OK;
     if (presentation->http2) {
         result ← transport_boundary_poll(&presentation->network);
@@ -469,6 +900,12 @@ static int on_tick(int descriptor, int events, void *context) {
     if (result == FC_OK && barrier) {
         result ← commit_stored_prefix(&presentation->conversation);
         presentation->last_barrier_ns ← now;
+        if (result == FC_OK) __android_log_print(ANDROID_LOG_INFO, "FastChat",
+            "source=%s prefix request=%llu attempt=%llu committed=%llu session_ns=%llu",
+            FC_SOURCE_REVISION, (unsigned long long)presentation->conversation.request,
+            (unsigned long long)presentation->conversation.attempt,
+            (unsigned long long)presentation->conversation.extents.committed,
+            (unsigned long long)presentation->created_ns);
     }
     if (result != FC_OK) {
         presentation->running ← 0;
@@ -483,11 +920,12 @@ static void window_created(ANativeActivity *activity, ANativeWindow *window) {
     Presentation *presentation ← activity->instance;
     presentation->window ← window;
     ANativeWindow_acquire(window);
+    attach_composer(presentation);
     present_stored_response(presentation);
 }
 static void window_destroyed(ANativeActivity *activity, ANativeWindow *window) {
     Presentation *presentation ← activity->instance;
-    if (presentation->window == window) { ANativeWindow_release(window); presentation->window ← NULL; }
+    if (presentation->window == window) { detach_settings(presentation); detach_composer(presentation); ANativeWindow_release(window); presentation->window ← NULL; }
 }
 static void redraw(ANativeActivity *activity, ANativeWindow *window) {
     (void)window; present_stored_response(activity->instance);
@@ -495,6 +933,31 @@ static void redraw(ANativeActivity *activity, ANativeWindow *window) {
 static void content_changed(ANativeActivity *activity, const ARect *rectangle) {
     Presentation *presentation ← activity->instance;
     presentation->content_bottom ← rectangle->bottom;
+    if (presentation->settings_visible) {
+        attach_settings(presentation);
+        present_stored_response(presentation); return;
+    }
+    if (presentation->native_panel) {
+        /* MATCH_PARENT follows the Activity's normal resize/IME insets. Do not
+         * apply WindowManager panel parameters to an ordinary content child. */
+        attach_composer(presentation);
+        present_stored_response(presentation); return;
+    }
+    /* Reattach against the new parent frame after resize/IME/rotation. */
+    if (presentation->composer_attached) {
+        JNIEnv *environment ← activity->env;
+        jclass layout_type ← (*environment)->GetObjectClass(environment, presentation->composer_layout);
+        int available ← rectangle->right - rectangle->left - (presentation->native_panel ? 0 : (int)(104*presentation->density));
+        if (available > 0) {
+            (*environment)->SetIntField(environment, presentation->composer_layout,
+                (*environment)->GetFieldID(environment, layout_type, "width", "I"), available);
+            (*environment)->CallVoidMethod(environment, presentation->composer_manager,
+                method(environment, presentation->composer_manager, "updateViewLayout", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V"),
+                presentation->native_panel ? presentation->native_panel : presentation->composer, presentation->composer_layout);
+        }
+        (*environment)->DeleteLocalRef(environment, layout_type);
+        clear_java_failure(presentation, environment);
+    } else attach_composer(presentation);
     present_stored_response(presentation);
 }
 static void input_created(ANativeActivity *activity, AInputQueue *queue) {
@@ -507,19 +970,61 @@ static void input_destroyed(ANativeActivity *activity, AInputQueue *queue) {
     AInputQueue_detachLooper(queue);
     presentation->input ← NULL;
 }
+static void resumed(ANativeActivity *activity) { attach_composer(activity->instance); }
+static void stopped(ANativeActivity *activity) {
+    Presentation *presentation ← activity->instance;
+    persist_draft(presentation);
+    detach_settings(presentation);
+    detach_composer(presentation);
+}
+static void *save_draft(ANativeActivity *activity, size_t *size) {
+    Presentation *presentation ← activity->instance;
+    *size ← 0;
+    if (!presentation->composer) return NULL;
+    JNIEnv *environment ← activity->env;
+    if ((*environment)->PushLocalFrame(environment, 8) < 0) return NULL;
+    jobject editable ← (*environment)->CallObjectMethod(environment, presentation->composer,
+        method(environment, presentation->composer, "getText", "()Landroid/text/Editable;"));
+    jstring text ← (*environment)->CallObjectMethod(environment, editable, method(environment, editable, "toString", "()Ljava/lang/String;"));
+    void *copy ← NULL;
+    if (!clear_java_failure(presentation, environment) && text) {
+        jsize length ← (*environment)->GetStringLength(environment, text);
+        /* Bound saved presentation state separately from the 1024-byte send
+           limit. Submitted conversation history remains in the disk store. */
+        if (length > 0 && length <= 4096) {
+            copy ← malloc((size_t)length*sizeof(jchar));
+            if (copy) {
+                (*environment)->GetStringRegion(environment, text, 0, length, copy);
+                if (clear_java_failure(presentation, environment)) { free(copy); copy ← NULL; }
+                else *size ← (size_t)length*sizeof(jchar);
+            }
+        }
+    }
+    (*environment)->PopLocalFrame(environment, NULL);
+    return copy;
+}
 static void destroyed(ANativeActivity *activity) {
     Presentation *presentation ← activity->instance;
+    detach_settings(presentation);
+    detach_composer(presentation);
+    material_destroy(presentation);
     if (presentation->http2) transport_boundary_close(&presentation->network);
     else if (presentation->running && !presentation->conversation.poisoned) fixture_transport_lost(&presentation->transport);
     if (presentation->timer >= 0) { ALooper_removeFd(presentation->looper, presentation->timer); close(presentation->timer); }
     if (presentation->composer) (*activity->env)->DeleteGlobalRef(activity->env, presentation->composer);
+    if (presentation->composer_layout) (*activity->env)->DeleteGlobalRef(activity->env, presentation->composer_layout);
+    if (presentation->composer_manager) (*activity->env)->DeleteGlobalRef(activity->env, presentation->composer_manager);
+    if (presentation->settings_panel) (*activity->env)->DeleteGlobalRef(activity->env, presentation->settings_panel);
+    if (presentation->settings_layout) (*activity->env)->DeleteGlobalRef(activity->env, presentation->settings_layout);
+    for (unsigned index ← 0; index < 6; index++)
+        if (presentation->settings_fields[index]) (*activity->env)->DeleteGlobalRef(activity->env, presentation->settings_fields[index]);
     if (presentation->window) ANativeWindow_release(presentation->window);
     conversation_close(&presentation->conversation);
     policy_close();
     free(presentation);
     activity->instance ← NULL;
 }
-static Result configure_transport(Presentation *presentation) {
+static Result configure_legacy_transport(Presentation *presentation) {
     /* Missing configuration selects the credential-free acceptance backend.
        A present but malformed configuration fails closed; no network fallback. */
     char filename[4096];
@@ -529,6 +1034,7 @@ static Result configure_transport(Presentation *presentation) {
     if (!file) return errno == ENOENT ? FC_OK : FC_REJECTED;
     char origin[2048] ← {0}, ca[2048] ← {0}, line[4096];
     unsigned seen ← 0;
+    ProviderRequestFormat format ← PROVIDER_CHAT_COMPLETIONS;
     Result result ← FC_OK;
     while (fgets(line, sizeof(line), file)) {
         size_t length ← strlen(line);
@@ -537,6 +1043,13 @@ static Result configure_transport(Presentation *presentation) {
         char *value ← strchr(line, '\t');
         if (!value || strchr(value+1, '\t')) { result ← FC_REJECTED; break; }
         *value ← 0; value ← value + 1;
+        if (!strcmp(line, "format")) {
+            if (seen & 16) { result ← FC_REJECTED; break; }
+            if (!strcmp(value, "responses")) format ← PROVIDER_RESPONSES;
+            else if (strcmp(value, "chat-completions")) { result ← FC_REJECTED; break; }
+            seen ← seen | 16;
+            continue;
+        }
         char *destination ← NULL;
         size_t capacity ← 0;
         unsigned bit ← 0;
@@ -549,9 +1062,10 @@ static Result configure_transport(Presentation *presentation) {
     }
     if (ferror(file)) result ← FC_REJECTED;
     fclose(file);
-    if (result != FC_OK || seen != 15 || ca[0] != '/' || presentation->provider_path[0] != '/') return FC_REJECTED;
+    if (result != FC_OK || (seen & 15) != 15 || ca[0] != '/' || presentation->provider_path[0] != '/') return FC_REJECTED;
     result ← transport_boundary_open(&presentation->network, &presentation->conversation, origin, ca);
     if (result != FC_OK) return result;
+    presentation->network.request_format ← format;
     presentation->http2 ← 1;
     count ← snprintf(filename, sizeof(filename), "%s/authorization.header", presentation->activity->internalDataPath);
     if (count < 0 || (size_t)count >= sizeof(filename)) return FC_REJECTED;
@@ -566,19 +1080,64 @@ static Result configure_transport(Presentation *presentation) {
     fclose(file);
     return result;
 }
+#include "provider_setup.inc"
+#include "material_panel.inc"
+static int acceptance_intent(Presentation *presentation, char *store, size_t capacity, char *fixture) {
+    JNIEnv *environment ← presentation->activity->env;
+    if ((*environment)->PushLocalFrame(environment, 12) < 0) return -1;
+    jobject activity ← presentation->activity->clazz;
+    jobject intent ← (*environment)->CallObjectMethod(environment, activity,
+        method(environment, activity, "getIntent", "()Landroid/content/Intent;"));
+    if (clear_java_failure(presentation, environment) || !intent) {
+        (*environment)->PopLocalFrame(environment, NULL); return -1;
+    }
+    jstring key ← (*environment)->NewStringUTF(environment, "fastchat_acceptance_store");
+    jstring value ← (*environment)->CallObjectMethod(environment, intent,
+        method(environment, intent, "getStringExtra", "(Ljava/lang/String;)Ljava/lang/String;"), key);
+    int result ← 0;
+    if (value) {
+        const char *name ← (*environment)->GetStringUTFChars(environment, value, NULL);
+        result ← -1;
+        if (name && strlen(name) > 6 && strlen(name) < capacity && !strncmp(name, "fc-m4-", 6)) {
+            result ← 1;
+            for (const char *part ← name; *part; part++)
+                if (!((*part >= 'a' && *part <= 'z') || (*part >= 'A' && *part <= 'Z') ||
+                      (*part >= '0' && *part <= '9') || *part == '-')) result ← -1;
+            if (result == 1) strcpy(store, name);
+        }
+        if (name) (*environment)->ReleaseStringUTFChars(environment, value, name);
+    }
+    key ← (*environment)->NewStringUTF(environment, "fastchat_acceptance_fixture");
+    value ← (*environment)->CallObjectMethod(environment, intent,
+        method(environment, intent, "getStringExtra", "(Ljava/lang/String;)Ljava/lang/String;"), key);
+    if (value) {
+        const char *name ← (*environment)->GetStringUTFChars(environment, value, NULL);
+        if (result != 1 || !name || (strcmp(name, ":long") && strcmp(name, ":lost") && strcmp(name, ":fail"))) result ← -1;
+        else strcpy(fixture, name); /* longest accepted literal is six bytes */
+        if (name) (*environment)->ReleaseStringUTFChars(environment, value, name);
+    }
+    if (clear_java_failure(presentation, environment)) result ← -1;
+    (*environment)->PopLocalFrame(environment, NULL);
+    return result;
+}
 __attribute__((visibility("default")))
 void ANativeActivity_onCreate(ANativeActivity *activity, void *saved, size_t saved_size) {
-    (void)saved; (void)saved_size;
     Presentation *presentation ← calloc(1, sizeof(*presentation));
     if (!presentation) { ANativeActivity_finish(activity); return; }
     presentation->activity ← activity;
     presentation->timer ← -1;
+    presentation->draft_checkpoint_size ← SIZE_MAX;
     presentation->density ← 1;
+    fc_page_reset(&presentation->page);
+    presentation->pressed_button ← FC_PAGE_NONE;
     presentation->conversation.journal ← -1;
     presentation->conversation.response ← -1;
     presentation->created_ns ← monotonic_ns();
     activity->instance ← presentation;
     activity->callbacks->onDestroy ← destroyed;
+    activity->callbacks->onResume ← resumed;
+    activity->callbacks->onStop ← stopped;
+    activity->callbacks->onSaveInstanceState ← save_draft;
     activity->callbacks->onNativeWindowCreated ← window_created;
     activity->callbacks->onNativeWindowDestroyed ← window_destroyed;
     activity->callbacks->onNativeWindowRedrawNeeded ← redraw;
@@ -587,18 +1146,48 @@ void ANativeActivity_onCreate(ANativeActivity *activity, void *saved, size_t sav
     activity->callbacks->onInputQueueCreated ← input_created;
     activity->callbacks->onInputQueueDestroyed ← input_destroyed;
     char path[4096];
-    int count ← snprintf(path, sizeof(path), "%s/conversation", activity->internalDataPath);
-    if (count < 0 || (size_t)count >= sizeof(path) || conversation_open(&presentation->conversation, path) != FC_OK || policy_open() != FC_OK) {
+    char acceptance_store[80] ← {0}, acceptance_fixture[8] ← {0};
+    int acceptance ← acceptance_intent(presentation, acceptance_store, sizeof(acceptance_store), acceptance_fixture);
+    presentation->acceptance ← acceptance;
+    int count ← snprintf(path, sizeof(path), "%s/%s", activity->internalDataPath,
+                         acceptance == 1 ? acceptance_store : "conversation");
+    if (acceptance < 0 || count < 0 || (size_t)count >= sizeof(path) || conversation_open(&presentation->conversation, path) != FC_OK || policy_open() != FC_OK) {
         presentation->failure ← 1;
         report_problem(presentation, "Store unavailable: submission disabled");
     }
     __android_log_print(ANDROID_LOG_INFO, "FastChat", "source=%s replay_ns=%llu", FC_SOURCE_REVISION,
         (unsigned long long)(monotonic_ns() - presentation->created_ns));
-    if (!presentation->failure && configure_transport(presentation) != FC_OK) {
-        presentation->failure ← 1;
+    /* A named acceptance store always selects the deterministic backend.
+       It never opens the ordinary conversation or reads account settings. */
+    if (!presentation->failure && !acceptance && configure_transport(presentation) != FC_OK) {
+        presentation->configuration_failure ← 1;
         report_problem(presentation, "Explicit transport profile unavailable; submission disabled");
     }
+    if (!FC_CANVAS_REFERENCE && !m3_framework_window(activity->env, activity->clazz)) {
+        presentation->failure ← 1;
+        clear_java_failure(presentation, activity->env);
+        report_problem(presentation, "Framework window ownership unavailable");
+        ANativeActivity_finish(activity);
+        return;
+    }
+    if (!FC_CANVAS_REFERENCE)
+        __android_log_print(ANDROID_LOG_INFO, "FastChat", "framework_window=normal-view-surface-and-input");
     create_composer(presentation);
+    if (!FC_CANVAS_REFERENCE) create_material_panel(presentation);
+    jchar disk_draft[4096];
+    size_t disk_draft_size ← 0;
+    if (!acceptance && !saved && private_file_read(activity->internalDataPath, "composer.draft",
+        disk_draft, sizeof(disk_draft), &disk_draft_size) == FC_OK && disk_draft_size % sizeof(jchar) == 0) {
+        saved ← disk_draft; saved_size ← disk_draft_size;
+    }
+    if (presentation->composer && saved && saved_size && saved_size <= 4096*sizeof(jchar) && saved_size % sizeof(jchar) == 0) {
+        JNIEnv *environment ← activity->env;
+        jstring draft ← (*environment)->NewString(environment, saved, (jsize)(saved_size ÷ sizeof(jchar)));
+        (*environment)->CallVoidMethod(environment, presentation->composer,
+            method(environment, presentation->composer, "setText", "(Ljava/lang/CharSequence;)V"), draft);
+        (*environment)->DeleteLocalRef(environment, draft);
+        clear_java_failure(presentation, environment);
+    }
     presentation->looper ← ALooper_forThread();
     if (!presentation->looper) presentation->looper ← ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
     presentation->timer ← timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
@@ -609,4 +1198,16 @@ void ANativeActivity_onCreate(ANativeActivity *activity, void *saved, size_t sav
     } else report_problem(presentation, "Fixture timer unavailable");
     __android_log_print(ANDROID_LOG_INFO, "FastChat", "native_slice=ready policy=%s recovered_partial=%d",
         renderer_follows_prefixes() ? "streaming" : "disk-first", presentation->conversation.recovered_partial);
+    __android_log_print(ANDROID_LOG_INFO, "FastChat", "source=%s store=%s phase=%s request=%llu attempt=%llu committed=%llu session_ns=%llu",
+        FC_SOURCE_REVISION, acceptance == 1 ? acceptance_store : "conversation", phase_name(presentation->conversation.phase),
+        (unsigned long long)presentation->conversation.request, (unsigned long long)presentation->conversation.attempt,
+        (unsigned long long)presentation->conversation.extents.committed, (unsigned long long)presentation->created_ns);
+    if (!presentation->failure && presentation->composer && acceptance_fixture[0]) {
+        JNIEnv *environment ← activity->env;
+        jstring prompt ← (*environment)->NewStringUTF(environment, acceptance_fixture);
+        (*environment)->CallVoidMethod(environment, presentation->composer,
+            method(environment, presentation->composer, "setText", "(Ljava/lang/CharSequence;)V"), prompt);
+        (*environment)->DeleteLocalRef(environment, prompt);
+        if (!clear_java_failure(presentation, environment)) presentation->acceptance_pending ← 1;
+    }
 }
