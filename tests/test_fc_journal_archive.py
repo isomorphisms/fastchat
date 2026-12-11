@@ -1,0 +1,218 @@
+"""Fictional journals encoded independently of the archive reader."""
+import hashlib
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+import warnings
+import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import fc_journal_archive as reader
+
+
+def oracle_crc(data):
+    c = 0xffffffff
+    for byte in data:
+        c ^= byte
+        for _ in range(8):
+            c = (c >> 1) ^ (0xedb88320 if c & 1 else 0)
+    return c
+
+
+def le(value, width):
+    return value.to_bytes(width, "little")
+
+
+def provider(backend=2, model=b"fictional-model"):
+    fields = (b"https://fictional.invalid", b"/chat", model)
+    return bytes([1,backend]) + b"".join(le(len(x),2) for x in fields) + b"".join(fields)
+
+
+def encode(seq, request, attempt, extent, response, event, payload=b"", extra=b"", magic=b"FC02"):
+    data = (magic + le(64+len(payload)+len(extra),4)
+            + b"".join(le(x,8) for x in (seq,request,attempt,extent))
+            + le(oracle_crc(response),4) + le(event,4) + le(len(payload),4)
+            + le(1,8) + bytes(4) + payload + extra)
+    return data[:60]+le(oracle_crc(data),4)+data[64:]
+
+
+def fixture():
+    records = []
+    def event(q,a,end,response,e,p=b"",extra=b"",magic=b"FC02"):
+        records.append(encode(len(records)+1,q,a,end,response,e,p,extra,magic))
+    a1 = "é!".encode()
+    a2 = b"partial"
+    a3 = b"retry answer"
+    a4 = b"last answer"
+    end1 = len(a1)
+    end2 = end1+len(a2)
+    end3 = end2+len(a3)
+    end4 = end3+len(a4)
+    event(1,0,0,b"",1,b"first")
+    event(1,1,0,b"",10)  # historical unrecorded route
+    event(1,1,0,b"",2)
+    event(1,1,1,a1[:1],3)  # UTF-8 character split across records
+    event(1,1,end1,a1,3)
+    event(1,1,end1,a1,4)
+    prompt = "new λ".encode()
+    frozen = prompt+b"\nfictional context"
+    route = provider()
+    event(2,1,end1,a1,1,prompt,le(len(frozen),4)+frozen+route,b"FC03")
+    event(2,2,end1,b"",10,route)
+    event(2,2,end1,b"",2)
+    event(2,2,end2,a2,3)
+    event(2,2,end2,a2,11,b"fictional tool")
+    event(2,2,end2,a2,8)
+    event(2,2,end2,a2,9)
+    event(2,3,end2,b"",10,route)
+    event(2,3,end2,b"",2)
+    event(2,3,end3,a3,3)
+    event(2,3,end3,a3,4)
+    event(3,3,end3,a3,1,b"last")
+    event(3,4,end3,b"",10,provider(3))
+    event(3,4,end3,b"",2)
+    event(3,4,end4,a4,3)
+    event(3,4,end4,a4,7)
+    return records,a1+a2+a3+a4+b"\0"*64+b"unreferenced fictional bytes",prompt,frozen
+
+
+def scan(records,arena,**kw):
+    return reader.scan(io.BytesIO(b"".join(records)),io.BytesIO(arena),**kw)
+
+
+def changed(raw, offset, data, repair=True):
+    out = bytearray(raw)
+    out[offset:offset+len(data)] = data
+    if repair:
+        out[60:64] = bytes(4)
+        out[60:64] = le(oracle_crc(out),4)
+    return bytes(out)
+
+
+class ArchiveTests(unittest.TestCase):
+    def test_independent_decode_and_attempt_ranges(self):
+        records,arena,prompt,frozen = fixture()
+        events=[]
+        report=scan(records,arena,emit=events.append)
+        self.assertEqual(report["versions"],{"FC02":21,"FC03":1})
+        self.assertEqual(report["phase"],"failed")
+        self.assertEqual(report["records"],22)
+        self.assertEqual(events[0]["route"] if "route" in events[0] else None,None)
+        self.assertIsNone(events[1]["route"])
+        import base64
+        self.assertEqual(base64.b64decode(events[6]["payload_b64"]),prompt)
+        self.assertEqual(base64.b64decode(events[6]["prepared_b64"]),frozen)
+        self.assertEqual(events[6]["original_route"]["model"],"fictional-model")
+        self.assertEqual(events[7]["route"],events[13]["route"])
+        self.assertEqual(events[10]["event"],"tool")
+        for number,expected in enumerate(("é!".encode(),b"partial",b"retry answer",b"last answer"),1):
+            a,b=scan(records,arena,wanted_attempt=number)["selected_attempt_range"]
+            self.assertEqual(arena[a:b],expected)
+        self.assertEqual(reader.crc(b"123456789"),0x340bc6d9)
+
+    def test_backup_restore_torn_tail_and_no_credentials(self):
+        records,arena,_,_=fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            original=root/"original"
+            original.mkdir()
+            journal=b"".join(records)+b"FC03fictional torn fragment"
+            (original/"history.events").write_bytes(journal)
+            (original/"responses.arena").write_bytes(arena)
+            (original/"settings").write_text("fictional credential sentinel")
+            path=root/"archive.zip"
+            report=reader.backup(original,path)
+            self.assertEqual(report["torn_tail_bytes"],len(b"FC03fictional torn fragment"))
+            self.assertEqual(reader.verify(path),report)
+            with zipfile.ZipFile(path) as z:
+                self.assertEqual(set(z.namelist()),{"history.events","responses.arena","manifest.json"})
+                manifest=json.loads(z.read("manifest.json"))
+                self.assertEqual(manifest["files"]["history.events"]["sha256"],hashlib.sha256(journal).hexdigest())
+            restored=root/"restored"
+            self.assertEqual(reader.restore(path,restored),report)
+            self.assertEqual((restored/"history.events").read_bytes(),journal)
+            self.assertEqual((restored/"responses.arena").read_bytes(),arena)
+            self.assertEqual((original/"history.events").read_bytes(),journal)
+            self.assertEqual((original/"responses.arena").read_bytes(),arena)
+            with self.assertRaises(FileExistsError):
+                reader.backup(original,path)
+            with self.assertRaises(FileExistsError):
+                reader.restore(path,restored)
+            with zipfile.ZipFile(path,"a") as z:
+                z.writestr("../unexpected","fictional")
+            with self.assertRaises(reader.Invalid):
+                reader.verify(path)
+
+    def test_mutations(self):
+        records,arena,_,_=fixture()
+        mutations=[
+            (6,changed(records[6],60,b"\0"*4,False)),  # CRC
+            (6,changed(records[6],8,le(99,8))),  # sequence
+            (6,changed(records[6],44,le(3,4))),  # FC03 non-submit
+            (6,changed(records[6],64,b"X")),  # frozen prefix mismatch
+            (6,changed(records[6],64+len("new λ".encode()),le(8192,4))),
+            (7,changed(records[7],len(records[7])-1,b"x")),  # different route
+            (9,changed(records[9],32,le(len(arena)+1,8))),  # outside arena
+            (9,changed(records[9],40,le(0,4))),  # response CRC
+            (3,changed(records[3],44,le(4,4))),  # completes split UTF8
+            (2,changed(records[2],0,b"FC99")),
+        ]
+        for index,raw in mutations:
+            with self.subTest(index=index,raw=raw[:64]):
+                bad=records.copy()
+                bad[index]=raw
+                with self.assertRaises(reader.Invalid):
+                    scan(bad,arena)
+        with self.assertRaises(reader.Invalid):
+            scan(records,b"x"+arena[1:])
+        report=scan(records[:-1]+[records[-1][:63]],arena)
+        self.assertEqual(report["torn_tail_bytes"],63)
+        # Header + declared payload partially present.
+        report=scan(records[:6]+[records[6][:70]],arena)
+        self.assertEqual(report["torn_tail_bytes"],70)
+
+    def test_projection_and_exact_sidecar_reassembly(self):
+        records,arena,prompt,frozen=fixture()
+        scan(records,arena)
+        projected=[]
+        sidecar={}
+        for seq,raw in enumerate(records,1):
+            p,side=reader.fc02_record_projection(raw)
+            projected.append(p)
+            if side is not None:
+                sidecar[seq]=side
+            # Independent pre-FC03 structural acceptance predicate.
+            self.assertEqual(p[:4],b"FC02")
+            self.assertEqual(len(p),64+int.from_bytes(p[48:52],"little"))
+            self.assertEqual(int.from_bytes(p[4:8],"little"),len(p))
+            self.assertEqual(int.from_bytes(p[60:64],"little"),
+                             oracle_crc(p[:60]+bytes(4)+p[64:]))
+        self.assertEqual(list(sidecar),[7])
+        self.assertEqual(projected[6][64:],prompt)
+        self.assertNotIn(frozen,projected[6])
+        self.assertEqual(projected[6][8:60],records[6][8:60])
+        self.assertEqual(scan(projected,arena)["phase"],"failed")
+        self.assertEqual([sidecar.get(i,p) for i,p in enumerate(projected,1)],records)
+
+    def test_archive_digest_mismatch(self):
+        records,arena,_,_=fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"bad.zip"
+            journal=b"".join(records)
+            manifest={"format":reader.FORMAT,"files":{
+                "history.events":{"bytes":len(journal),"sha256":hashlib.sha256(journal).hexdigest()},
+                "responses.arena":{"bytes":len(arena),"sha256":hashlib.sha256(arena).hexdigest()}}}
+            with zipfile.ZipFile(path,"w") as z:
+                z.writestr("history.events",journal)
+                z.writestr("responses.arena",arena[:-1]+b"X")
+                z.writestr("manifest.json",json.dumps(manifest))
+            with self.assertRaises(reader.Invalid):
+                reader.restore(path,Path(tmp)/"new")
+            self.assertFalse((Path(tmp)/"new").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
