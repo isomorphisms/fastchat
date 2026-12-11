@@ -1,0 +1,70 @@
+name: Native journal archive compatibility
+on:
+  pull_request:
+    paths:
+      - 'tools/fc_journal_archive.py'
+      - 'tests/test_fc_journal_archive.py'
+      - 'tests/test_native_archive.py'
+      - 'tests/native_archive.c'
+      - 'scripts/test-journal-native.grease'
+      - 'src/conversation.c'
+      - 'src/conversation.h'
+      - 'src/admission.generated.h'
+      - 'src/file_window.h'
+      - 'src/utf8_scalar.h'
+      - 'third-party/appendfat-arena/**'
+      - '.github/workflows/journal-native.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  native-archive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Exact archive candidate
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Exact pre-FC03 native reader
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: isomorphisms/fastchat
+          ref: 9e11d5a4f804685c3093e310c8dd865599669d2e
+          path: legacy-core
+          persist-credentials: false
+      - name: Qualified ICK producer already used by FastChat
+        id: ick
+        uses: isomorphisms/ai-ci/ick-host@015cc7901ae0b3ad262b476f24e129b53c56db95
+      - name: Exact Grease already used by FastChat
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          repository: dilapidated-shed/grease
+          run-id: 41253994123
+          artifact-ids: 13062637698
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: grease
+      - name: Verify Grease executable
+        run: |
+          chmod +x grease/_bin/cxx-asan/ysh
+          echo '7e31cd05b7a9d8fb2a4a9e003a7f3fcb0159138506d17f0fb28da8cbe22aa85c  grease/_bin/cxx-asan/ysh' | sha256sum -c -
+          sudo sysctl vm.mmap_rnd_bits=28
+      - name: Real writers, native readers and portable restoration
+        run: >
+          env ASAN_OPTIONS=detect_leaks=0 grease/_bin/cxx-asan/ysh
+          scripts/test-journal-native.grease "${{ steps.ick.outputs.compiler }}"
+          "$GITHUB_WORKSPACE/legacy-core" "$GITHUB_WORKSPACE/native-archive-receipt"
+          ${{ steps.ick.outputs.link_flags }}
+      - name: Preserve exact native qualification
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: journal-native-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            native-archive-receipt
+            ${{ runner.temp }}/ick-host-stage/qualification
+            ${{ runner.temp }}/ick-host-stage/host-runtime.sha256

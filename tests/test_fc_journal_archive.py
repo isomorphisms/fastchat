@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -93,6 +94,92 @@ def changed(raw, offset, data, repair=True):
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_incomplete_native_scalar_prefixes_and_completed_invalid_scalars(self):
+        for prefix in (b"\xe0\x80", b"\xed\xa0", b"\xf4\x90"):
+            with self.subTest(prefix=prefix):
+                records = [encode(1,1,0,0,b"",1,b"fictional"),
+                           encode(2,1,1,0,b"",10),
+                           encode(3,1,1,0,b"",2),
+                           encode(4,1,1,len(prefix),prefix,3),
+                           encode(5,1,1,len(prefix),prefix,8)]
+                self.assertEqual(scan(records,prefix)["phase"], "uncertain")
+                complete = records[:-1] + [encode(5,1,1,len(prefix),prefix,4)]
+                with self.assertRaises(reader.Invalid):
+                    scan(complete,prefix)
+                # A final continuation reveals the invalid scalar. Correct
+                # journal/response checksums must not hide the semantic error.
+                suffix = b"\x80" * (2 if prefix[0] == 0xf4 else 1)
+                response = prefix + suffix
+                invalid = records[:3] + [encode(4,1,1,len(response),response,3)]
+                with self.assertRaises(reader.Invalid):
+                    scan(invalid,response)
+
+    def test_external_digest_rejects_internally_rehashed_changed_archive(self):
+        records,arena,_,_=fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            source=root/"source"
+            source.mkdir()
+            (source/"history.events").write_bytes(b"".join(records))
+            (source/"responses.arena").write_bytes(arena)
+            original=root/"original.zip"
+            report=reader.backup(source,original)
+            checksum=hashlib.sha256(original.read_bytes()).hexdigest()
+            self.assertEqual(report["archive_sha256"],checksum)
+            self.assertEqual(reader.verify(original,checksum),report)
+            with zipfile.ZipFile(original) as z:
+                files={name:z.read(name) for name in z.namelist()}
+            files["responses.arena"]=arena[:-1]+b"X"
+            manifest=json.loads(files["manifest.json"])
+            manifest["files"]["responses.arena"]["sha256"]=hashlib.sha256(files["responses.arena"]).hexdigest()
+            files["manifest.json"]=json.dumps(manifest).encode()
+            changed_zip=root/"changed.zip"
+            with zipfile.ZipFile(changed_zip,"w") as z:
+                for name,data in files.items():
+                    z.writestr(name,data)
+            reader.verify(changed_zip)  # Valid but different snapshot.
+            with self.assertRaises(reader.Invalid):
+                reader.verify(changed_zip,checksum)
+            with self.assertRaises(reader.Invalid):
+                reader.restore(changed_zip,root/"refused",checksum)
+            self.assertFalse((root/"refused").exists())
+
+    def test_private_staging_and_strict_manifest(self):
+        records,arena,_,_=fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            source=root/"source"
+            source.mkdir(mode=0o700)
+            (source/"history.events").write_bytes(b"".join(records))
+            (source/"responses.arena").write_bytes(arena)
+            with self.assertRaises(reader.Invalid):
+                reader.backup(source,source/"nested.zip")
+            shared=root/"shared"
+            shared.mkdir()
+            os.chmod(shared,0o755)
+            with self.assertRaises(reader.Invalid):
+                reader.backup(source,shared/"refused.zip")
+            checkout=root/"checkout"
+            checkout.mkdir(mode=0o700)
+            (checkout/".git").write_text("fictional checkout marker")
+            with self.assertRaises(reader.Invalid):
+                reader.backup(source,checkout/"refused.zip")
+            archive=root/"good.zip"
+            reader.backup(source,archive)
+            with zipfile.ZipFile(archive) as z:
+                files={name:z.read(name) for name in z.namelist()}
+            duplicate=files["manifest.json"].replace(b'"format":', b'"format":"discarded", "format":',1)
+            manifest=json.loads(files["manifest.json"])
+            manifest["files"]["history.events"]["bytes"] = str(len(files["history.events"]))
+            for number,data in enumerate((duplicate,json.dumps(manifest).encode())):
+                bad=root/(str(number)+".zip")
+                with zipfile.ZipFile(bad,"w") as z:
+                    for name,value in files.items():
+                        z.writestr(name,data if name=="manifest.json" else value)
+                with self.assertRaises(reader.Invalid):
+                    reader.restore(bad,root/("restore-"+str(number)))
+                self.assertFalse((root/("restore-"+str(number))).exists())
+
     def test_independent_decode_and_attempt_ranges(self):
         records,arena,prompt,frozen = fixture()
         events=[]

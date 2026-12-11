@@ -6,6 +6,7 @@ on:
     paths:
       - 'tools/fc_journal_archive.py'
       - 'tests/test_fc_journal_archive.py'
+      - 'tests/test_archive_failures.py'
       - '.github/workflows/journal-archive.yml'
 permissions:
   contents: read
@@ -16,5 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - run: python3 -m unittest discover -s tests -p test_fc_journal_archive.py -v
+      - run: python3 -m unittest discover -s tests -p test_archive_failures.py -v

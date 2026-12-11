@@ -2,7 +2,7 @@
 """Read-only FC02/FC03 snapshot reader and byte-exact local archive (stdlib)."""
 import argparse
 import base64
-import codecs
+import ctypes
 import hashlib
 import json
 import os
@@ -34,6 +34,10 @@ class Invalid(ValueError):
     pass
 
 
+class PublicationUncertain(OSError):
+    """Complete output exists, but the final directory sync failed."""
+
+
 def require(condition, message):
     if not condition:
         raise Invalid(message)
@@ -57,6 +61,35 @@ def utf8(raw):
         return raw.decode("utf-8")
     except UnicodeError as exc:
         raise Invalid("invalid UTF-8") from exc
+
+
+class ResponseUTF8:
+    """Match the native writer's validation at scalar completion.
+
+    A durable interrupted response may end with E0 80, ED A0 or F4 90.
+    Native code checks scalar range only when its last continuation arrives.
+    Keep at most three unfinished bytes; strictly decode complete scalars.
+    """
+    def __init__(self):
+        self.pending = b""
+
+    def feed(self, block):
+        data = self.pending + block
+        self.pending = b""
+        if not data:
+            return
+        index = len(data)-1
+        lower = max(0, len(data)-4)
+        while index >= lower and data[index] & 0xc0 == 0x80:
+            index -= 1
+        if index >= lower:
+            lead = data[index]
+            width = (2 if 0xc2 <= lead <= 0xdf else
+                     3 if 0xe0 <= lead <= 0xef else
+                     4 if 0xf0 <= lead <= 0xf4 else 0)
+            if width and len(data)-index < width:
+                self.pending, data = data[index:], data[:index]
+        utf8(data)
 
 
 def route(raw):
@@ -94,7 +127,7 @@ def scan(journal, arena, emit=None, wanted_attempt=None):
     pos = seq = request = attempt = phase = base = extent = high = 0
     pending = False
     response_crc = INIT
-    decoder = codecs.getincrementaldecoder("utf-8")()
+    decoder = ResponseUTF8()
     prepared_route = None
     selected = None
     versions = {"FC02": 0, "FC03": 0}
@@ -142,7 +175,7 @@ def scan(journal, arena, emit=None, wanted_attempt=None):
             base = end
             extent = 0
             response_crc = INIT
-            decoder = codecs.getincrementaldecoder("utf-8")()
+            decoder = ResponseUTF8()
         else:
             require(q == request+(event == 1) and a == attempt,
                     "request/attempt identity")
@@ -157,13 +190,10 @@ def scan(journal, arena, emit=None, wanted_attempt=None):
         while remaining:
             block = exact(arena, min(remaining, CHUNK))
             response_crc = crc(block, response_crc)
-            try:
-                decoder.decode(block, final=False)
-            except UnicodeError as exc:
-                raise Invalid("invalid response UTF-8") from exc
+            decoder.feed(block)
             remaining -= len(block)
         require(response_crc == rc, "response CRC at sequence %d" % s)
-        require(event != 4 or not decoder.getstate()[0], "incomplete completed UTF-8")
+        require(event != 4 or not decoder.pending, "incomplete completed UTF-8")
         extent = end-base
         high = max(high, end)
         if wanted_attempt is not None and a == wanted_attempt:
@@ -193,7 +223,7 @@ def scan(journal, arena, emit=None, wanted_attempt=None):
         phase = {4:5,5:3,6:6,7:7,8:4}.get(event, phase)
         if event in (1,9):
             base, extent, response_crc = high, 0, INIT
-            decoder = codecs.getincrementaldecoder("utf-8")()
+            decoder = ResponseUTF8()
         seq, request, attempt = s, q, a
         pos += length
         versions[magic.decode("ascii")] += 1
@@ -226,10 +256,15 @@ def snapshot(directory):
 
 
 def open_regular(path):
+    before = os.lstat(path)
+    require(stat.S_ISREG(before.st_mode), "not a regular file")
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
                  | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
     try:
-        require(stat.S_ISREG(os.fstat(fd).st_mode), "not a regular file")
+        opened = os.fstat(fd)
+        require(stat.S_ISREG(opened.st_mode)
+                and (before.st_dev, before.st_ino) == (opened.st_dev, opened.st_ino),
+                "input changed while opening")
         return os.fdopen(fd, "rb")
     except BaseException:
         os.close(fd)
@@ -251,9 +286,78 @@ def transfer(src, dest=None):
     return dict(bytes=n, sha256=digest.hexdigest())
 
 
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def output_path(path, source=None):
+    """Reuse the private, outside-checkout staging policy of browser-transfer."""
+    path = Path(path)
+    require(path.name not in ("", ".", ".."), "invalid output name")
+    parent = path.parent.resolve(strict=True)
+    st = parent.stat()
+    require(stat.S_ISDIR(st.st_mode) and st.st_mode & 0o077 == 0,
+            "output parent must be private")
+    if hasattr(os, "getuid"):
+        require(st.st_uid == os.getuid(), "output parent belongs to another user")
+    require(not any((p / ".git").exists() for p in (parent, *parent.parents)),
+            "archive output must be outside a checkout")
+    if source is not None:
+        original = Path(source).resolve(strict=True)
+        require(parent != original and original not in parent.parents,
+                "archive output must be outside the source snapshot")
+    target = parent / path.name
+    if os.path.lexists(target):
+        raise FileExistsError("output already exists")
+    # Check directory fsync support before creating any output.
+    sync_directory(parent)
+    return target
+
+
+def create_private(path):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                 | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        return os.fdopen(fd, "wb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def publish_directory(staging, target):
+    """Atomic, no-replace directory publication; no check-then-rename fallback.
+
+    The read-only decoder remains portable. Durable restore currently requires
+    Linux renameat2 and a filesystem implementing RENAME_NOREPLACE.
+    """
+    require(sys.platform.startswith("linux"), "atomic restore unavailable")
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = getattr(libc, "renameat2", None)
+    require(rename is not None, "atomic restore unavailable")
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                      ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    # AT_FDCWD and RENAME_NOREPLACE, from the Linux UAPI.
+    if rename(-100, os.fsencode(staging), -100, os.fsencode(target), 1) != 0:
+        raise OSError(ctypes.get_errno(), "restore publication failed")
+
+
+def publication_barrier(parent):
+    try:
+        sync_directory(parent)
+    except OSError as exc:
+        # Complete verified data already exists. Never remove it on this path.
+        raise PublicationUncertain("complete output exists; directory sync failed") from exc
+
+
 def backup(directory, target):
     """Publish only after validation, copy, source stability and readback."""
-    target = Path(target)
+    target = output_path(target, source=directory)
     fd, tmp = tempfile.mkstemp(prefix=".fc-archive-", dir=target.parent)
     os.close(fd)
     try:
@@ -269,63 +373,105 @@ def backup(directory, target):
             # Compare a second source read with the bytes in the archive.
             require([transfer(x) for x in (j,a)] ==
                     [manifest["files"][x] for x in FILES], "source changed during copy")
-        require(verify(tmp) == report, "archive readback mismatch")
+        archive_report = verify(tmp)
+        require({k: v for k, v in archive_report.items() if k != "archive_sha256"}
+                == report, "archive readback mismatch")
         with open(tmp, "rb") as f:
             os.fsync(f.fileno())
         # No overwrite, including symlinks. Requires local hard-link support.
         os.link(tmp,target)
-        return report
-    finally:
         os.unlink(tmp)
+        tmp = None
+        publication_barrier(target.parent)
+        return archive_report
+    finally:
+        if tmp is not None:
+            os.unlink(tmp)
+
+
+def sha256_text(value):
+    return (isinstance(value, str) and len(value) == 64
+            and all(c in "0123456789abcdef" for c in value))
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, "duplicate manifest key")
+        result[key] = value
+    return result
 
 
 @contextmanager
-def checked_archive(path):
-    with zipfile.ZipFile(path,"r") as z:
-        names = z.namelist()
-        require(len(names) == 3 and set(names) == set(FILES+("manifest.json",)),
-                "unexpected or duplicate archive members")
-        require(all(x.compress_type == zipfile.ZIP_STORED and not x.flag_bits & 1
-                    for x in z.infolist()), "unsupported archive encoding")
-        require(z.getinfo("manifest.json").file_size <= 4096, "manifest too large")
-        manifest = json.loads(z.read("manifest.json"))
-        require(isinstance(manifest,dict) and set(manifest) == {"format","files"}
-                and manifest["format"] == FORMAT and isinstance(manifest["files"],dict)
-                and set(manifest["files"]) == set(FILES), "manifest schema")
-        for name in FILES:
-            with z.open(name) as member:
-                require(transfer(member) == manifest["files"][name], "archive member digest")
-        with z.open(FILES[0]) as j, z.open(FILES[1]) as a:
-            report = scan(j,a)
-        yield z, manifest, report
+def checked_archive(path, archive_sha256=None):
+    if archive_sha256 is not None:
+        require(sha256_text(archive_sha256), "invalid external archive digest")
+    # Hold one descriptor from hashing through extraction. A path replacement
+    # cannot switch the archive after its trusted receipt has been checked.
+    with open_regular(path) as archive:
+        before = file_signature(archive)
+        actual_sha256 = transfer(archive)["sha256"]
+        require(archive_sha256 is None or actual_sha256 == archive_sha256,
+                "external archive digest mismatch")
+        with zipfile.ZipFile(archive,"r") as z:
+            names = z.namelist()
+            require(len(names) == 3 and set(names) == set(FILES+("manifest.json",)),
+                    "unexpected or duplicate archive members")
+            require(all(x.compress_type == zipfile.ZIP_STORED and not x.flag_bits & 1
+                        for x in z.infolist()), "unsupported archive encoding")
+            require(z.getinfo("manifest.json").file_size <= 4096, "manifest too large")
+            manifest = json.loads(z.read("manifest.json"), object_pairs_hook=unique_object)
+            require(isinstance(manifest,dict) and set(manifest) == {"format","files"}
+                    and manifest["format"] == FORMAT and isinstance(manifest["files"],dict)
+                    and set(manifest["files"]) == set(FILES), "manifest schema")
+            for name in FILES:
+                entry = manifest["files"][name]
+                require(isinstance(entry, dict) and set(entry) == {"bytes", "sha256"}
+                        and type(entry["bytes"]) is int and entry["bytes"] >= 0
+                        and entry["bytes"] == z.getinfo(name).file_size
+                        and sha256_text(entry["sha256"]), "manifest file schema")
+                with z.open(name) as member:
+                    require(transfer(member) == entry, "archive member digest")
+            with z.open(FILES[0]) as j, z.open(FILES[1]) as a:
+                report = scan(j,a)
+            report["archive_sha256"] = actual_sha256
+            yield z, manifest, report
+        require(file_signature(archive) == before
+                and transfer(archive)["sha256"] == actual_sha256,
+                "archive changed during verification or restore")
 
 
-def verify(path):
-    with checked_archive(path) as (_,__,report):
+def verify(path, archive_sha256=None):
+    with checked_archive(path, archive_sha256) as (_,__,report):
         return report
 
 
-def restore(path, directory):
-    """Never extract arbitrary member paths or overwrite an existing directory."""
-    target = Path(directory)
-    with checked_archive(path) as (z,manifest,report):
-        target.mkdir(mode=0o700)
-        created = []
-        try:
+def restore(path, directory, archive_sha256=None):
+    """Publish a complete verified pair; never overwrite an existing name."""
+    target = output_path(directory)
+    staging = None
+    try:
+        with checked_archive(path, archive_sha256) as (z,manifest,report):
+            staging = Path(tempfile.mkdtemp(prefix=".fc-restore-", dir=target.parent))
             for name in FILES:
-                with z.open(name) as src, open(target/name, "xb") as out:
-                    created.append(target/name)
+                with z.open(name) as src, create_private(staging/name) as out:
                     require(transfer(src,out) == manifest["files"][name], "restore digest")
                     out.flush()
                     os.fsync(out.fileno())
-            with snapshot(target) as (j,a):
-                require(scan(j,a) == report, "restore readback")
-        except BaseException:
-            for p in created:
-                p.unlink()
-            target.rmdir()
-            raise
-    return report
+            with snapshot(staging) as (j,a):
+                require(scan(j,a) == {k: v for k, v in report.items()
+                                     if k != "archive_sha256"}, "restore readback")
+                require([transfer(x) for x in (j,a)] ==
+                        [manifest["files"][x] for x in FILES], "restore byte readback")
+            sync_directory(staging)
+        # checked_archive has now repeated its source hash/stability check.
+        publish_directory(staging, target)
+        staging = None
+        publication_barrier(target.parent)
+        return report
+    finally:
+        if staging is not None:
+            shutil.rmtree(staging)
 
 
 def fc02_record_projection(raw):
@@ -357,9 +503,11 @@ def main():
     b.add_argument("archive")
     v = sub.add_parser("verify")
     v.add_argument("archive")
+    v.add_argument("--archive-sha256", help="trusted external SHA-256 of the whole ZIP")
     r = sub.add_parser("restore")
     r.add_argument("archive")
     r.add_argument("new_directory")
+    r.add_argument("--archive-sha256", help="trusted external SHA-256 of the whole ZIP")
     a = sub.add_parser("response",help="PRIVATE raw bytes of one durable attempt")
     a.add_argument("directory")
     a.add_argument("attempt",type=int)
@@ -385,12 +533,14 @@ def main():
         elif args.command == "backup":
             report = backup(args.directory,args.archive)
         elif args.command == "verify":
-            report = verify(args.archive)
+            report = verify(args.archive,args.archive_sha256)
         else:
-            report = restore(args.archive,args.new_directory)
+            report = restore(args.archive,args.new_directory,args.archive_sha256)
         print(json.dumps(report,sort_keys=True))
     except (OSError, ValueError, zipfile.BadZipFile, RuntimeError, struct.error) as exc:
         # Do not dump conversation content or paths to shared logs.
+        if isinstance(exc, PublicationUncertain):
+            p.exit(1,"complete output exists; publication durability is uncertain; verify it before retrying\n")
         p.exit(1,"archive operation failed: "+type(exc).__name__+"\n")
 
 
