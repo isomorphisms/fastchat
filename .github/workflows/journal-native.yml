@@ -13,6 +13,7 @@ on:
       - 'src/file_window.h'
       - 'src/utf8_scalar.h'
       - 'third-party/appendfat-arena/**'
+      - '.github/actions/pinned-grease/**'
       - '.github/workflows/journal-native.yml'
   workflow_dispatch:
 permissions:
@@ -39,15 +40,8 @@ jobs:
       - name: Qualified ICK producer already used by FastChat
         id: ick
         uses: isomorphisms/ai-ci/ick-host@015cc7901ae0b3ad262b476f24e129b53c56db95
-      - name: Exact Grease already used by FastChat
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          repository: dilapidated-shed/grease
-          run-id: 41253994123
-          artifact-ids: 13062637698
-          github-token: ${{ github.token }}
-          merge-multiple: true
-          path: grease
+      - name: Rebuild exact Grease from the existing immutable source action
+        uses: ./.github/actions/pinned-grease
       - name: Verify Grease executable
         run: |
           chmod +x grease/_bin/cxx-asan/ysh
@@ -68,3 +62,4 @@ jobs:
             native-archive-receipt
             ${{ runner.temp }}/ick-host-stage/qualification
             ${{ runner.temp }}/ick-host-stage/host-runtime.sha256
+            grease-source/_tmp/soil/
