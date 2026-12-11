@@ -1,0 +1,20 @@
+name: Fictional journal archive
+on:
+  push:
+    branches: [work/fc-journal-archive]
+  pull_request:
+    paths:
+      - 'tools/fc_journal_archive.py'
+      - 'tests/test_fc_journal_archive.py'
+      - '.github/workflows/journal-archive.yml'
+permissions:
+  contents: read
+jobs:
+  fictional-journal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tests -p test_fc_journal_archive.py -v
