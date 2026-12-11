@@ -1,0 +1,49 @@
+name: Fictional journal through existing Drive client
+
+on:
+  push:
+    branches: [work/fc-journal-archive]
+    paths:
+      - 'tools/fc_journal_archive.py'
+      - 'tests/test_fc_journal_archive.py'
+      - 'tests/test_fc_journal_drive_fixture.py'
+      - '.github/workflows/journal-drive-fixture.yml'
+  pull_request:
+    paths:
+      - 'tools/fc_journal_archive.py'
+      - 'tests/test_fc_journal_archive.py'
+      - 'tests/test_fc_journal_drive_fixture.py'
+      - '.github/workflows/journal-drive-fixture.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  fictional-existing-drive-client:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: dilapidated-shed/cloud-storage-api
+          ref: 0d2db199567bcbf5cf33cf25f4d613b68d0a465c
+          path: _cloud-storage
+          persist-credentials: false
+      # Same D compiler/libcurl build as the upstream D client workflow.
+      - name: Refresh package index
+        run: sudo apt-get update
+      - name: Install existing D build prerequisites
+        run: sudo apt-get install -y ldc libcurl4-openssl-dev
+      - name: Build pinned existing Drive client
+        run: make -C "${{ github.workspace }}/_cloud-storage/d"
+      - name: Run pinned upstream fictional contract
+        run: make -C "${{ github.workspace }}/_cloud-storage/d" test
+      - name: Round trip fictional FastChat archive through loopback fixture
+        run: >-
+          python3 "${{ github.workspace }}/tests/test_fc_journal_drive_fixture.py"
+          --drive-client "${{ github.workspace }}/_cloud-storage/build/google-drive-api-d"
+          --server-script "${{ github.workspace }}/_cloud-storage/tests/google-drive-api-d-server.mjs"
