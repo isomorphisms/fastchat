@@ -27,4 +27,7 @@ Result provider_request_body_for(ProviderRequestFormat, const char *model, const
    Refusal never returns a partial body as a successful request. */
 Result provider_conversation_body_for(ProviderRequestFormat, const char *model, Conversation *,
                                      char *body, size_t capacity, size_t *written);
+/* One journaled user command in a messages/input array, including Responses. */
+Result provider_command_body_for(ProviderRequestFormat, const char *model, Conversation *,
+                                char *body, size_t capacity, size_t *written);
 #endif
