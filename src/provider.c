@@ -383,8 +383,8 @@ static Result begin_context_message(RequestBody *body, const char *role, int *fi
     if (length < 0 || (size_t)length >= sizeof(prefix)) return FC_REJECTED;
     return append_request_bytes(body, prefix, (size_t)length);
 }
-Result provider_conversation_body_for(ProviderRequestFormat format, const char *model, Conversation *conversation,
-                                     char *bytes, size_t capacity, size_t *written) {
+static Result message_array_for(ProviderRequestFormat format, const char *model, Conversation *conversation,
+                                int command_only, char *bytes, size_t capacity, size_t *written) {
     *written ← 0;
     if (!bytes || !capacity) return FC_REJECTED;
     bytes[0] ← 0;
@@ -402,9 +402,10 @@ Result provider_conversation_body_for(ProviderRequestFormat format, const char *
     if (count < 0 || (size_t)count >= sizeof(prefix)) return FC_REJECTED;
     result ← append_request_bytes(&body, prefix, (size_t)count);
     int first ← 1;
-    /* The body remains 8192 bytes at the actual transport boundary. Refuse
-       excess history explicitly; never silently drop or summarize a turn. */
-    for (uint64_t request ← 1; result == FC_OK && request <= conversation->request; request++) {
+    /* The fixture journal owns its history. All other providers still require
+       the full transcript and reject it if the body exceeds the wire budget. */
+    uint64_t start ← command_only ? conversation->request : 1;
+    for (uint64_t request ← start; result == FC_OK && request <= conversation->request; request++) {
         HistoryTurn turn;
         result ← history_turn(conversation, request, &turn);
         if (result != FC_OK) break;
@@ -445,4 +446,12 @@ Result provider_conversation_body_for(ProviderRequestFormat format, const char *
     if (result != FC_OK) { bytes[0] ← 0; return result; }
     *written ← body.length;
     return FC_OK;
+}
+Result provider_conversation_body_for(ProviderRequestFormat format, const char *model, Conversation *conversation,
+                                     char *bytes, size_t capacity, size_t *written) {
+    return message_array_for(format, model, conversation, 0, bytes, capacity, written);
+}
+Result provider_command_body_for(ProviderRequestFormat format, const char *model, Conversation *conversation,
+                                char *bytes, size_t capacity, size_t *written) {
+    return message_array_for(format, model, conversation, 1, bytes, capacity, written);
 }

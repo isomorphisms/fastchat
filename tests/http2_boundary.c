@@ -120,14 +120,14 @@ static void exercise_context(const char *origin, const char *ca, const char *roo
     }
     printf("PASS HTTP2 TLS two-turn durable replay/context %s\n", name);
 }
-static void yente_turn(TransportBoundary *boundary, const char *model, const char *path,
-                       ProviderRequestFormat format, int retry, Phase expected) {
+static void yente_command(TransportBoundary *boundary, const char *model, const char *path,
+                          ProviderRequestFormat format, const char *command, Phase expected) {
     Conversation *conversation ← boundary->provider.conversation;
     boundary->request_format ← format;
     AttemptProvider provider;
     assert(transport_boundary_provider(boundary, model, path, &provider) == FC_OK);
-    if (retry) assert(retry_request_to(conversation, &provider) == FC_OK);
-    else assert(submit_text_to(conversation, "/wish tea", 9, &provider) == FC_OK);
+    if (!command) assert(retry_request_to(conversation, &provider) == FC_OK);
+    else assert(submit_text_to(conversation, command, strlen(command), &provider) == FC_OK);
     assert(transport_boundary_send(boundary, model, path) == FC_OK);
     uint64_t start ← now();
     while (boundary->active || boundary->pending) {
@@ -136,6 +136,46 @@ static void yente_turn(TransportBoundary *boundary, const char *model, const cha
         usleep(1000);
     }
     assert(conversation->phase == expected);
+}
+static void yente_turn(TransportBoundary *boundary, const char *model, const char *path,
+                       ProviderRequestFormat format, int retry, Phase expected) {
+    yente_command(boundary, model, path, format, retry ? NULL : "/wish tea", expected);
+}
+static void exercise_yente_withdrawal(const char *origin, const char *ca, const char *root,
+                                      ProviderRequestFormat format) {
+    char directory[4096];
+    snprintf(directory, sizeof(directory), "%s/yente-withdrawal-%d", root, (int)format);
+    const char *path ← format == PROVIDER_RESPONSES ? "/v1/responses/fictional" : "/v1/chat/completions/fictional";
+    Conversation conversation;
+    assert(conversation_open(&conversation, directory) == FC_OK);
+    assert(submit_text(&conversation, "local only", 10) == FC_OK);
+    assert(admit_event(&conversation, conversation.request, conversation.attempt, START) == FC_OK);
+    unsigned char reply[8192];
+    memset(reply, 'x', sizeof(reply));
+    WriteResult stored ← store_response_bytes(&conversation, conversation.request, conversation.attempt, reply, sizeof(reply));
+    assert(stored.result == FC_OK && stored.consumed == sizeof(reply));
+    assert(admit_event(&conversation, conversation.request, conversation.attempt, COMPLETE) == FC_OK);
+    conversation_close(&conversation);
+    assert(conversation_open(&conversation, directory) == FC_OK);
+    TransportBoundary boundary;
+    assert(transport_boundary_open(&boundary, &conversation, origin, ca) == FC_OK);
+    assert(transport_boundary_authorization(&boundary, "Authorization: Bearer fixture-native-only-token") == FC_OK);
+    yente_command(&boundary, "yente-mock", path, format, "/withdraw-consent", COMPLETED);
+    transport_boundary_close(&boundary);
+    conversation_close(&conversation);
+    assert(conversation_open(&conversation, directory) == FC_OK);
+    HistoryTurn turn;
+    assert(conversation.request == 2 && history_turn(&conversation, 1, &turn) == FC_OK);
+    assert(turn.extent == sizeof(reply) && !strcmp(turn.prompt, "local only"));
+    unsigned char window[FC_VIEW_BYTES];
+    for (size_t offset ← 0; offset < sizeof(reply); offset ← offset + sizeof(window)) {
+        size_t length;
+        assert(read_history_window(&conversation, &turn, offset, window, sizeof(window), &length) == FC_OK);
+        assert(length == sizeof(window) && !memcmp(window, reply + offset, length));
+    }
+    assert(history_turn(&conversation, 2, &turn) == FC_OK && !strcmp(turn.prompt, "/withdraw-consent"));
+    conversation_close(&conversation);
+    printf("PASS Yente withdrawal past 8192 saved bytes, local history intact %s\n", path);
 }
 static void exercise_yente(const char *origin, const char *ca, const char *root, int restarted) {
     char directory[4096], second[4096], corrupt[4096];
@@ -186,6 +226,8 @@ static void exercise_yente(const char *origin, const char *ca, const char *root,
     assert(fc_submit_with_event_id(boundary.engine, 1, 1, chat, "{}", 2, "not a valid token") != 0);
     transport_boundary_close(&boundary);
     conversation_close(&conversation);
+    exercise_yente_withdrawal(origin, ca, root, PROVIDER_CHAT_COMPLETIONS);
+    exercise_yente_withdrawal(origin, ca, root, PROVIDER_RESPONSES);
     puts("PASS Yente durable retry and new requests; damaged nonce and invalid header refused");
 }
 int main(int count, char **arguments) {

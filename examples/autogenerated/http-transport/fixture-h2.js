@@ -29,14 +29,17 @@ server.on('stream', (stream, headers) => {
       const event = headers['x-yente-event-id'];
       const fixture = request.model === 'yente-mock' && path !== '/candidate-ordinary';
       const authorized = headers.authorization === 'Bearer fixture-native-only-token';
-      if (!Array.isArray(messages) || messages.at(-1)?.content !== '/wish tea' ||
+      const withdrawal = Array.isArray(messages) && messages.at(-1)?.content === '/withdraw-consent';
+      if (!Array.isArray(messages) || (fixture ? messages.length !== 1 : messages.length < 2) ||
+          (withdrawal ? !fixture : messages.at(-1)?.content !== '/wish tea') ||
           messages.at(-1)?.role !== 'user' || !request.stream || !authorized ||
           (fixture ? !/^[0-9a-f]{32}-[1-9][0-9]*$/.test(event) : event !== undefined)) {
         stream.respond({':status': 400}); stream.end(); return;
       }
-      console.log(`yente\t${path}\t${request.model}\t${event || '-'}`);
+      if (withdrawal) console.log(`withdrawal\t${path}\t${messages.length}\t${event}`);
+      else console.log(`yente\t${path}\t${request.model}\t${event || '-'}`);
       stream.respond({':status': 200, 'content-type': 'text/event-stream'});
-      if (fixture && !responses) {
+      if (fixture && !responses && !withdrawal) {
         const attempts = (yenteAttempts.get(event) || 0) + 1;
         yenteAttempts.set(event, attempts);
         if (attempts < 3) { stream.end('data: {"type":"response.output_text.delta"'); return; }

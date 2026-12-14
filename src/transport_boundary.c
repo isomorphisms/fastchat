@@ -94,11 +94,14 @@ Result transport_boundary_send(TransportBoundary *boundary, const char *model, c
     provider_open(&boundary->provider, conversation);
     char body[8192];
     size_t length;
-    Result result ← provider_conversation_body_for(boundary->request_format, model, conversation, body, sizeof(body), &length);
+    int fixture ← yente_fixture(&provider);
+    Result result ← fixture
+        ? provider_command_body_for(boundary->request_format, model, conversation, body, sizeof(body), &length)
+        : provider_conversation_body_for(boundary->request_format, model, conversation, body, sizeof(body), &length);
     if (result != FC_OK) return result;
     char id[FC_YENTE_KEY_BYTES + 1];
     const char *event_id ← NULL;
-    if (yente_fixture(&provider)) {
+    if (fixture) {
         result ← fixture_event_id(conversation, id);
         if (result != FC_OK) return result;
         event_id ← id;
