@@ -1452,9 +1452,79 @@ static void settings_cases(void) {
     puts("PASS private provider setup, rejected credential injection, atomic replacement, malformed settings and bounded durable drafts");
 }
 
+static void draft_interruption_cases(void) {
+    char directory[] ← "/tmp/fastchat-draft-interruption-XXXXXX";
+    assert(mkdtemp(directory));
+    /* Android saved its instance first. The IME delivered more UTF-16 text
+       before stop, so the later private checkpoint must take precedence. */
+    uint16_t older[] ← {'a', '\n', 'b'};
+    uint16_t later[] ← {'a', '\n', 'b', 0xd83d, 0xde00};
+    uint16_t restored[16], checkpoint[16];
+    size_t restored_size, checkpoint_size;
+    assert(draft_restore(directory, older, sizeof(older), restored, sizeof(restored),
+                         &restored_size, checkpoint, &checkpoint_size) == FC_OK);
+    assert(restored_size == sizeof(older) && !memcmp(restored, older, restored_size) && !checkpoint_size);
+
+    assert(private_file_write(directory, "composer.draft", later, sizeof(later)) == FC_OK);
+    assert(draft_restore(directory, older, sizeof(older), restored, sizeof(restored),
+                         &restored_size, checkpoint, &checkpoint_size) == FC_OK);
+    assert(restored_size == sizeof(later) && restored_size == checkpoint_size);
+    assert(!memcmp(restored, later, restored_size) && !memcmp(restored, checkpoint, restored_size));
+
+    /* After a successful send, the committed empty file must win even if
+       Android still holds a nonempty saved state from before submission. */
+    assert(private_file_write(directory, "composer.draft", NULL, 0) == FC_OK);
+    assert(draft_restore(directory, older, sizeof(older), restored, sizeof(restored),
+                         &restored_size, checkpoint, &checkpoint_size) == FC_OK);
+    assert(!restored_size && !checkpoint_size);
+
+    /* A torn UTF-16 file may report failure but cannot replace the fallback. */
+    assert(private_file_write(directory, "composer.draft", later, sizeof(later)-1) == FC_OK);
+    assert(draft_restore(directory, older, sizeof(older), restored, sizeof(restored),
+                         &restored_size, checkpoint, &checkpoint_size) == FC_CORRUPT);
+    assert(restored_size == sizeof(older) && !memcmp(restored, older, restored_size) && !checkpoint_size);
+
+    assert(private_file_write(directory, "composer.draft", older, sizeof(older)) == FC_OK);
+    char pending[128];
+    snprintf(pending, sizeof(pending), "%s/.composer.draft.pending", directory);
+    assert(symlink("composer.draft", pending) == 0);
+    assert(private_file_write(directory, "composer.draft", later, sizeof(later)) == FC_STORAGE_ERROR);
+    size_t snapshot_size;
+    void *snapshot ← draft_preserve_failed_save(directory, later, sizeof(later), &snapshot_size);
+    assert(snapshot && snapshot_size <= FC_DRAFT_SNAPSHOT_LIMIT);
+    assert(draft_restore(directory, snapshot, snapshot_size, restored, sizeof(restored),
+                         &restored_size, checkpoint, &checkpoint_size) == FC_OK);
+    assert(restored_size == sizeof(later) && !memcmp(restored, later, restored_size));
+    assert(checkpoint_size == sizeof(older) && !memcmp(checkpoint, older, checkpoint_size));
+
+    /* A successful later stop may save even the same text as the old file.
+       Its fresh private checkpoint supersedes the failed-save snapshot. */
+    assert(private_file_write(directory, "composer.draft", older, sizeof(older)) == FC_OK);
+    assert(draft_restore(directory, snapshot, snapshot_size, restored, sizeof(restored),
+                         &restored_size, checkpoint, &checkpoint_size) == FC_OK);
+    assert(restored_size == sizeof(older) && !memcmp(restored, older, restored_size));
+    assert(private_file_write(directory, "composer.draft", NULL, 0) == FC_OK);
+    assert(draft_restore(directory, snapshot, snapshot_size, restored, sizeof(restored),
+                         &restored_size, checkpoint, &checkpoint_size) == FC_OK);
+    assert(!restored_size && !checkpoint_size);
+    free(snapshot);
+
+    /* A failed attempt to clear also carries honest empty editor state. */
+    assert(private_file_write(directory, "composer.draft", older, sizeof(older)) == FC_OK);
+    snapshot ← draft_preserve_failed_save(directory, NULL, 0, &snapshot_size);
+    assert(snapshot);
+    assert(draft_restore(directory, snapshot, snapshot_size, restored, sizeof(restored),
+                         &restored_size, checkpoint, &checkpoint_size) == FC_OK);
+    assert(!restored_size && checkpoint_size == sizeof(older));
+    free(snapshot);
+    remove_directory(directory);
+    puts("PASS interrupted composer restore, failed checkpoint, later commit, clear and legacy fallback");
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--file-window") == 0) { immutable_file_window_cases(); return 0; }
     if (argc == 2 && strcmp(argv[1], "--arena-reuse") == 0) { arena_reuse_case(); return 0; }
+    if (argc == 2 && strcmp(argv[1], "--draft-restore") == 0) { draft_interruption_cases(); return 0; }
     if (argc == 3 && strcmp(argv[1], "replay") == 0) return fresh_process_replay(argv[2]);
     if (argc == 3 && strcmp(argv[1], "corpus") == 0) return comparison_corpus(argv[2]);
     if (argc == 4 && strcmp(argv[1], "benchmark") == 0)
@@ -1473,6 +1543,7 @@ int main(int argc, char **argv) {
     provider_context_cases();
     provider_identity_cases();
     settings_cases();
+    draft_interruption_cases();
     giant_framed_offer_case();
     prefix_visibility_case();
     response_cases();

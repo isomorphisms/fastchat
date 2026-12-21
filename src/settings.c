@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -67,8 +68,11 @@ Result private_file_write(const char *directory, const char *name, const void *b
     close(parent);
     return result;
 }
-Result private_file_read(const char *directory, const char *name, void *bytes, size_t capacity, size_t *length) {
+static Result private_file_read_present(const char *directory, const char *name, void *bytes,
+                                        size_t capacity, size_t *length, int *present,
+                                        struct stat *identity) {
     *length ← 0;
+    *present ← 0;
     int parent ← private_directory(directory);
     if (parent < 0) return FC_STORAGE_ERROR;
     int file ← openat(parent, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
@@ -76,23 +80,110 @@ Result private_file_read(const char *directory, const char *name, void *bytes, s
     close(parent);
     if (missing) return FC_OK;
     if (file < 0) return FC_STORAGE_ERROR;
+    *present ← 1;
     struct stat status;
     Result result ← FC_CORRUPT;
     if (fstat(file, &status) == 0 && S_ISREG(status.st_mode) && status.st_nlink == 1
         && (status.st_mode & 077) == 0 && status.st_size >= 0 && (uint64_t)status.st_size <= capacity) {
-        size_t total ← 0;
-        while (total < (size_t)status.st_size) {
-            ssize_t amount ← read(file, (unsigned char *)bytes + total, (size_t)status.st_size - total);
-            if (amount < 0 && errno == EINTR) continue;
-            if (amount <= 0) break;
-            total ← total + (size_t)amount;
-        }
-        unsigned char extra;
-        if (total == (size_t)status.st_size && read(file, &extra, 1) == 0) {
-            *length ← total; result ← FC_OK;
+        if (bytes) {
+            size_t total ← 0;
+            while (total < (size_t)status.st_size) {
+                ssize_t amount ← read(file, (unsigned char *)bytes + total, (size_t)status.st_size - total);
+                if (amount < 0 && errno == EINTR) continue;
+                if (amount <= 0) break;
+                total ← total + (size_t)amount;
+            }
+            unsigned char extra;
+            if (total == (size_t)status.st_size && read(file, &extra, 1) == 0) result ← FC_OK;
+        } else result ← FC_OK;
+        if (result == FC_OK) {
+            *length ← (size_t)status.st_size;
+            if (identity) *identity ← status;
         }
     }
     close(file);
+    return result;
+}
+Result private_file_read(const char *directory, const char *name, void *bytes, size_t capacity, size_t *length) {
+    int present;
+    return private_file_read_present(directory, name, bytes, capacity, length, &present, NULL);
+}
+
+/* Device/inode and timestamps identify the private file observed after a
+   failed atomic write. A later successful write replaces that file. */
+typedef struct { uint64_t file[6]; } DraftIdentity;
+typedef struct { uint64_t signature, baseline_known; DraftIdentity baseline; } DraftSnapshot;
+_Static_assert(sizeof(DraftSnapshot) + 2*FC_DRAFT_UNITS == FC_DRAFT_SNAPSHOT_LIMIT,
+               "saved composer state must stay bounded");
+/* Starts with an invalid UTF-16 surrogate pair on the supported little-endian ABIs. */
+static const uint64_t draft_signature ← UINT64_C(0x315446415244d800);
+
+static DraftIdentity draft_identity(const struct stat *status) {
+    return (DraftIdentity){{(uint64_t)status->st_dev, (uint64_t)status->st_ino,
+        (uint64_t)status->st_ctim.tv_sec, (uint64_t)status->st_ctim.tv_nsec,
+        (uint64_t)status->st_mtim.tv_sec, (uint64_t)status->st_mtim.tv_nsec}};
+}
+
+void *draft_preserve_failed_save(const char *directory, const void *draft, size_t draft_size,
+                                 size_t *snapshot_size) {
+    *snapshot_size ← 0;
+    if (draft_size > 2*FC_DRAFT_UNITS || draft_size % sizeof(uint16_t)) return NULL;
+    DraftSnapshot header ← { .signature ← draft_signature };
+    struct stat status;
+    int present;
+    size_t length;
+    if (private_file_read_present(directory, "composer.draft", NULL, 2*FC_DRAFT_UNITS,
+            &length, &present, &status) == FC_OK && present && !(length % sizeof(uint16_t))) {
+        header.baseline_known ← 1;
+        header.baseline ← draft_identity(&status);
+    }
+    unsigned char *snapshot ← malloc(sizeof(header) + draft_size);
+    if (snapshot) {
+        memcpy(snapshot, &header, sizeof(header));
+        if (draft_size) memcpy(snapshot + sizeof(header), draft, draft_size);
+        *snapshot_size ← sizeof(header) + draft_size;
+    }
+    return snapshot;
+}
+
+Result draft_restore(const char *directory, const void *snapshot, size_t snapshot_size,
+                     void *draft, size_t capacity, size_t *draft_size,
+                     void *checkpoint, size_t *checkpoint_size) {
+    const unsigned char *fallback ← snapshot;
+    size_t fallback_size ← snapshot_size;
+    DraftSnapshot header ← {0};
+    if (snapshot_size >= sizeof(header.signature)) memcpy(&header.signature, snapshot, sizeof(header.signature));
+    if (header.signature == draft_signature) {
+        if (snapshot_size >= sizeof(header)) {
+            memcpy(&header, snapshot, sizeof(header));
+            fallback ← fallback + sizeof(header);
+            fallback_size ← fallback_size - sizeof(header);
+        } else fallback ← NULL;
+    }
+    if (fallback_size > capacity || fallback_size % sizeof(uint16_t) || header.baseline_known > 1)
+        fallback ← NULL;
+
+    struct stat status;
+    int present;
+    size_t length;
+    *draft_size ← 0;
+    *checkpoint_size ← 0;
+    Result result ← private_file_read_present(directory, "composer.draft", checkpoint,
+                                               capacity, &length, &present, &status);
+    if (result == FC_OK && length % sizeof(uint16_t)) result ← FC_CORRUPT;
+    if (result == FC_OK && present) {
+        *checkpoint_size ← length;
+        DraftIdentity current ← draft_identity(&status);
+        if (!fallback || !header.baseline_known || memcmp(&header.baseline, &current, sizeof(current))) {
+            memcpy(draft, checkpoint, length);
+            *draft_size ← length;
+            return FC_OK;
+        }
+    }
+    if (fallback) {
+        memcpy(draft, fallback, fallback_size);
+        *draft_size ← fallback_size;
+    }
     return result;
 }
 Result settings_save(const char *directory, const ProviderSettings *settings) {

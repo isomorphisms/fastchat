@@ -32,10 +32,19 @@ With neither configuration, the UI explicitly identifies the test responder.
 
 Drafts use the same atomic private-file boundary, storing at most 4096 UTF-16
 units outside the conversation journal. The main loop checks once a second,
-compares bytes with its bounded checkpoint and writes only changes. Stop and
-Setup also checkpoint. Submission clears the draft after the durable user
-event is accepted. Named deterministic acceptance stores never read or write
-ordinary settings or drafts.
+compares bytes with its bounded checkpoint and writes only changes. Pause,
+Stop, Android instance-state saving and Setup also checkpoint. On a failed
+private checkpoint during state saving, Android receives a bounded copy of
+the pending text tied to the file still on disk. If that file is still current
+at restart, the pending text takes precedence. A later private checkpoint
+supersedes the pending snapshot, including when it clears a submitted draft.
+Legacy instance snapshots can still restore text with no private checkpoint.
+Submission clears the draft after the durable user event is accepted. Named
+deterministic acceptance stores never read or write ordinary settings or drafts.
+
+The composer retains text delivered to its Android EditText. The keyboard or
+recognizer may stop before delivering the rest of the utterance. FastChat does
+not keep a recording or insert text the recognizer never supplied.
 
 The host suite exercises real private-file replacement, incomplete writes left
 under the temporary name, malformed and duplicate settings, credential-header

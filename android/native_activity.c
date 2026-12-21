@@ -68,8 +68,8 @@ typedef struct {
     int policy_owned;
     char import_notice[144];
     char acceptance_store[80], acceptance_fixture[8];
-    jchar initial_draft[4096];
-    size_t initial_draft_size;
+    void *draft_snapshot;
+    size_t draft_snapshot_size;
     unsigned char native_response_bytes[FC_VIEW_BYTES];
     size_t native_response_length;
     M3Theme theme;
@@ -78,8 +78,9 @@ typedef struct {
     jobject settings_panel, settings_layout, settings_fields[6];
     int settings_visible, settings_attached, configuration_failure, acceptance;
     uint64_t draft_check_ns;
-    jchar draft_checkpoint[4096];
+    jchar draft_checkpoint[FC_DRAFT_UNITS];
     size_t draft_checkpoint_size;
+    int draft_write_failed;
     int acceptance_pending;
     Conversation conversation;
     FixtureTransport transport;
@@ -112,6 +113,8 @@ static void close_settings(Presentation *);
 static void attach_settings(Presentation *);
 static void detach_settings(Presentation *);
 static void persist_draft(Presentation *);
+static Result read_composer_draft(Presentation *, jchar *, size_t *);
+static Result store_composer_draft(Presentation *, const jchar *, size_t);
 static void material_present(Presentation *);
 static void material_destroy(Presentation *);
 static void imported_panel_destroy(JNIEnv *, ImportedPanel *);
@@ -610,7 +613,7 @@ static void create_composer(Presentation *presentation) {
     jclass edit_type ← (*environment)->FindClass(environment, "android/widget/EditText");
     jobject edit ← (*environment)->NewObject(environment, edit_type,
         (*environment)->GetMethodID(environment, edit_type, "<init>", "(Landroid/content/Context;)V"), activity);
-    bound_editor(environment, edit, 4096);
+    bound_editor(environment, edit, FC_DRAFT_UNITS);
     (*environment)->CallVoidMethod(environment, edit, method(environment, edit, "setInputType", "(I)V"), 0x20001); /* text + multiline */
     (*environment)->CallVoidMethod(environment, edit, method(environment, edit, "setFocusableInTouchMode", "(Z)V"), JNI_TRUE);
     (*environment)->CallVoidMethod(environment, edit, method(environment, edit, "setMinLines", "(I)V"), 1);
@@ -1031,6 +1034,11 @@ static void resumed(ANativeActivity *activity) {
     if (presentation->mode == UI_LIVE) attach_composer(presentation);
     else present_imported(presentation);
 }
+static void paused(ANativeActivity *activity) {
+    /* Capture text already delivered to the editor at the first lifecycle
+       boundary. Stop can still capture an IME edit that settles afterwards. */
+    persist_draft(activity->instance);
+}
 static void stopped(ANativeActivity *activity) {
     Presentation *presentation ← activity->instance;
     persist_draft(presentation);
@@ -1043,30 +1051,30 @@ static void *save_draft(ANativeActivity *activity, size_t *size) {
     Presentation *presentation ← activity->instance;
     *size ← 0;
     if (!live_enabled(presentation) || !presentation->composer) return NULL;
-    JNIEnv *environment ← activity->env;
-    if ((*environment)->PushLocalFrame(environment, 8) < 0) return NULL;
-    jobject editable ← (*environment)->CallObjectMethod(environment, presentation->composer,
-        method(environment, presentation->composer, "getText", "()Landroid/text/Editable;"));
-    jstring text ← (*environment)->CallObjectMethod(environment, editable, method(environment, editable, "toString", "()Ljava/lang/String;"));
+    jchar draft[FC_DRAFT_UNITS];
+    size_t draft_size;
+    if (read_composer_draft(presentation, draft, &draft_size) != FC_OK) return NULL;
     void *copy ← NULL;
-    if (!clear_java_failure(presentation, environment) && text) {
-        jsize length ← (*environment)->GetStringLength(environment, text);
-        /* Bound saved presentation state separately from the 1024-byte send
-           limit. Submitted conversation history remains in the disk store. */
-        if (length > 0 && length <= 4096) {
-            copy ← malloc((size_t)length*sizeof(jchar));
-            if (copy) {
-                (*environment)->GetStringRegion(environment, text, 0, length, copy);
-                if (clear_java_failure(presentation, environment)) { free(copy); copy ← NULL; }
-                else *size ← (size_t)length*sizeof(jchar);
-            }
-        }
+    if (presentation->acceptance && draft_size) {
+        copy ← malloc(draft_size);
+        if (copy) { memcpy(copy, draft, draft_size); *size ← draft_size; }
+    } else if (!presentation->acceptance && store_composer_draft(presentation, draft, draft_size) != FC_OK) {
+        copy ← draft_preserve_failed_save(activity->internalDataPath, draft, draft_size, size);
     }
-    (*environment)->PopLocalFrame(environment, NULL);
+    private_bytes_clear(draft, draft_size);
     return copy;
+}
+static void forget_draft_snapshot(Presentation *presentation) {
+    if (presentation->draft_snapshot) {
+        private_bytes_clear(presentation->draft_snapshot, presentation->draft_snapshot_size);
+        free(presentation->draft_snapshot);
+        presentation->draft_snapshot ← NULL;
+        presentation->draft_snapshot_size ← 0;
+    }
 }
 static void destroyed(ANativeActivity *activity) {
     Presentation *presentation ← activity->instance;
+    forget_draft_snapshot(presentation);
     forget_archive_activity(presentation);
     detach_settings(presentation);
     detach_composer(presentation);
@@ -1303,26 +1311,25 @@ static void begin_live(Presentation *p) {
     }
     create_composer(p);
     if (!FC_CANVAS_REFERENCE) create_material_panel(p);
+    jchar recovered_draft[FC_DRAFT_UNITS];
+    size_t recovered_size ← 0;
     if (!p->acceptance) {
-        size_t length ← 0;
-        if (private_file_read(activity->internalDataPath, "composer.draft", p->draft_checkpoint,
-            sizeof(p->draft_checkpoint), &length) == FC_OK && length % sizeof(jchar) == 0) {
-            p->draft_checkpoint_size ← length;
-            if (!p->initial_draft_size) {
-                memcpy(p->initial_draft, p->draft_checkpoint, length);
-                p->initial_draft_size ← length;
-            }
-        }
+        Result restored ← draft_restore(activity->internalDataPath, p->draft_snapshot, p->draft_snapshot_size,
+            recovered_draft, sizeof(recovered_draft), &recovered_size, p->draft_checkpoint, &p->draft_checkpoint_size);
+        if (restored != FC_OK) report_problem(p, "Saved draft could not be restored");
+    } else if (p->draft_snapshot_size && p->draft_snapshot_size <= sizeof(recovered_draft)) {
+        recovered_size ← p->draft_snapshot_size;
+        memcpy(recovered_draft, p->draft_snapshot, recovered_size);
     }
-    if (p->composer && p->initial_draft_size) {
+    forget_draft_snapshot(p);
+    if (p->composer && recovered_size) {
         JNIEnv *e ← activity->env;
-        jstring draft ← (*e)->NewString(e, p->initial_draft, (jsize)(p->initial_draft_size ÷ sizeof(jchar)));
+        jstring draft ← (*e)->NewString(e, recovered_draft, (jsize)(recovered_size ÷ sizeof(jchar)));
         (*e)->CallVoidMethod(e, p->composer, method(e, p->composer, "setText", "(Ljava/lang/CharSequence;)V"), draft);
         (*e)->DeleteLocalRef(e, draft);
         clear_java_failure(p, e);
     }
-    private_bytes_clear(p->initial_draft, sizeof(p->initial_draft));
-    p->initial_draft_size ← 0;
+    private_bytes_clear(recovered_draft, recovered_size);
     __android_log_print(ANDROID_LOG_INFO, "FastChat", "native_slice=ready policy=%s recovered_partial=%d",
         renderer_follows_prefixes() ? "streaming" : "disk-first", p->conversation.recovered_partial);
     __android_log_print(ANDROID_LOG_INFO, "FastChat", "source=%s store=%s phase=%s request=%llu attempt=%llu committed=%llu session_ns=%llu",
@@ -1378,10 +1385,7 @@ static void poll_imported(Presentation *p) {
             begin_live(p);
             return;
         } else {
-            if (p->mode == UI_RESOLVING) {
-                private_bytes_clear(p->initial_draft, sizeof(p->initial_draft));
-                p->initial_draft_size ← 0;
-            }
+            if (p->mode == UI_RESOLVING) forget_draft_snapshot(p);
             p->mode ← result.mode == IMPORT_ROUTE_IMPORTED ? UI_IMPORTED : UI_IMPORT_RECOVERY;
             if (result.has_view) {
                 p->imported_view ← result.view;
@@ -1424,13 +1428,17 @@ void ANativeActivity_onCreate(ANativeActivity *activity, void *saved, size_t sav
     p->conversation.journal ← -1;
     p->conversation.response ← -1;
     p->created_ns ← monotonic_ns();
-    if (saved && saved_size && saved_size <= sizeof(p->initial_draft) && saved_size % sizeof(jchar) == 0) {
-        memcpy(p->initial_draft, saved, saved_size);
-        p->initial_draft_size ← saved_size;
+    if (saved && saved_size && saved_size <= FC_DRAFT_SNAPSHOT_LIMIT && saved_size % sizeof(jchar) == 0) {
+        p->draft_snapshot ← malloc(saved_size);
+        if (p->draft_snapshot) {
+            memcpy(p->draft_snapshot, saved, saved_size);
+            p->draft_snapshot_size ← saved_size;
+        }
     }
     activity->instance ← p;
     activity->callbacks->onDestroy ← destroyed;
     activity->callbacks->onResume ← resumed;
+    activity->callbacks->onPause ← paused;
     activity->callbacks->onStop ← stopped;
     activity->callbacks->onSaveInstanceState ← save_draft;
     activity->callbacks->onNativeWindowCreated ← window_created;

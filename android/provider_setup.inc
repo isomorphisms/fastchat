@@ -298,30 +298,46 @@ static void save_settings(Presentation *presentation) {
     } else report_problem(presentation, "Settings invalid or unavailable; check fields and storage");
     present_stored_response(presentation);
 }
-static void persist_draft(Presentation *presentation) {
-    if (!live_enabled(presentation) || presentation->acceptance || !presentation->composer) return;
+static Result read_composer_draft(Presentation *presentation, jchar *units, size_t *size) {
+    *size ← 0;
     JNIEnv *environment ← presentation->activity->env;
-    if ((*environment)->PushLocalFrame(environment, 8) < 0) return;
+    if ((*environment)->PushLocalFrame(environment, 8) < 0) return FC_REJECTED;
     jobject editable ← (*environment)->CallObjectMethod(environment, presentation->composer,
         method(environment, presentation->composer, "getText", "()Landroid/text/Editable;"));
     jstring text ← editable ? (*environment)->CallObjectMethod(environment, editable,
         method(environment, editable, "toString", "()Ljava/lang/String;")) : NULL;
+    Result result ← FC_REJECTED;
     if (!clear_java_failure(presentation, environment) && text) {
         jsize length ← (*environment)->GetStringLength(environment, text);
-        if (length <= 4096) {
-            jchar units[4096];
+        if (length <= FC_DRAFT_UNITS) {
             (*environment)->GetStringRegion(environment, text, 0, length, units);
-            size_t size ← (size_t)length*sizeof(jchar);
-            if (!clear_java_failure(presentation, environment)
-                && (size != presentation->draft_checkpoint_size || memcmp(units, presentation->draft_checkpoint, size))) {
-                if (private_file_write(presentation->activity->internalDataPath, "composer.draft", units, size) != FC_OK)
-                    report_problem(presentation, "Draft could not be saved");
-                else {
-                    memcpy(presentation->draft_checkpoint, units, size);
-                    presentation->draft_checkpoint_size ← size;
-                }
+            if (!clear_java_failure(presentation, environment)) {
+                *size ← (size_t)length*sizeof(jchar);
+                result ← FC_OK;
             }
         } else report_problem(presentation, "Draft exceeds 4096 UTF-16 units; shorten it to save");
     }
     (*environment)->PopLocalFrame(environment, NULL);
+    return result;
+}
+static Result store_composer_draft(Presentation *presentation, const jchar *units, size_t size) {
+    if (!presentation->draft_write_failed && size == presentation->draft_checkpoint_size
+        && !memcmp(units, presentation->draft_checkpoint, size)) return FC_OK;
+    Result result ← private_file_write(presentation->activity->internalDataPath, "composer.draft", units, size);
+    /* After a failed write, stop must reaffirm even the previous byte value.
+       Otherwise it could leave an older pending instance snapshot in charge. */
+    presentation->draft_write_failed ← result != FC_OK;
+    if (result == FC_OK) {
+        memcpy(presentation->draft_checkpoint, units, size);
+        presentation->draft_checkpoint_size ← size;
+    } else report_problem(presentation, "Draft could not be saved");
+    return result;
+}
+static void persist_draft(Presentation *presentation) {
+    if (!live_enabled(presentation) || presentation->acceptance || !presentation->composer) return;
+    jchar units[FC_DRAFT_UNITS];
+    size_t size;
+    if (read_composer_draft(presentation, units, &size) == FC_OK)
+        store_composer_draft(presentation, units, size);
+    private_bytes_clear(units, size);
 }
