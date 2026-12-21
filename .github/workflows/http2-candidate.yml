@@ -6,12 +6,72 @@ permissions:
   contents: read
   actions: read
 jobs:
+  # Only this reviewed job may read Pauly. No FastChat code runs here.
+  pauly-selector:
+    if: >-
+      github.repository == 'isomorphisms/fastchat' &&
+      github.actor != 'dependabot[bot]' &&
+      (github.event_name == 'workflow_dispatch' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    environment: pauly-selector
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      PAULY_REVISION: 6df98b1acb222b94b44d23bc8614b9c0459dc9ee
+    steps:
+      - name: Require the protected read-only Pauly deploy key
+        run: test "${{ secrets.PAULY_SHORE_DEPLOY_KEY != '' }}" = true
+      - name: Exact Pauly native selector and independent oracle
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: isomorphisms/pauly-shore
+          ref: ${{ env.PAULY_REVISION }}
+          path: pauly-reference
+          ssh-key: ${{ secrets.PAULY_SHORE_DEPLOY_KEY }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /native/position.h
+            /native/position-driver.c
+            /native/test-position.py
+            /mock-code/position.awk
+      - name: Fetch only the candidate header for comparison
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: candidate
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /src/pauly-position.h
+      - name: Require the exact Pauly revision and identical header bytes
+        run: |
+          test "$(git -C pauly-reference rev-parse HEAD)" = "$PAULY_REVISION"
+          test "$(git -C candidate rev-parse HEAD)" = "${{ github.event.pull_request.head.sha || github.sha }}"
+          test ! -L candidate/src
+          test -f candidate/src/pauly-position.h
+          test ! -L candidate/src/pauly-position.h
+          cmp candidate/src/pauly-position.h pauly-reference/native/position.h
+      - name: Qualified division-capable C producer
+        id: ick
+        uses: isomorphisms/ai-ci/ick-host@015cc7901ae0b3ad262b476f24e129b53c56db95
+      - name: Locate the exact C frontend
+        run: echo "ICK_SUPPORT=$(dirname "$("${{ steps.ick.outputs.compiler }}" -print-prog-name=cc1)")" >> "$GITHUB_ENV"
+      - name: Compare the native selector with the original Pauly implementation
+        run: |
+          "${{ steps.ick.outputs.compiler }}" "-B${{ env.ICK_SUPPORT }}/" -std=c11 -O2 -Wall -Wextra -Werror ${{ steps.ick.outputs.link_flags }} pauly-reference/native/position-driver.c -o position-driver > "$RUNNER_TEMP/pauly-build.log" 2>&1
+          python3 -I pauly-reference/native/test-position.py ./position-driver > "$RUNNER_TEMP/pauly-oracle.log" 2>&1
+          grep -Fx 'PASS 2592 native-versus-AWK selection cases' "$RUNNER_TEMP/pauly-oracle.log"
   provider-path:
+    needs: pauly-selector
+    # A skipped prerequisite (e.g. a fork) must not turn into a green check.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
       ASAN_OPTIONS: detect_leaks=0
     steps:
+      - name: Require successful Pauly qualification
+        run: test "${{ needs.pauly-selector.result }}" = success
       - name: Exact candidate source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -56,18 +116,6 @@ jobs:
           "${{ steps.ick.outputs.compiler }}" "${{ env.ICK_SUPPORT }}"
           "$GITHUB_WORKSPACE/http2/prefix" "$GITHUB_WORKSPACE/pauly-handoff-receiver" --pauly-receiver
           ${{ steps.ick.outputs.link_flags }}
-      - name: Exact Pauly native selector and independent oracle
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          repository: isomorphisms/pauly-shore
-          ref: 6df98b1acb222b94b44d23bc8614b9c0459dc9ee
-          path: pauly-reference
-          persist-credentials: false
-      - name: Compare the native selector with the original Pauly implementation
-        run: |
-          cmp src/pauly-position.h pauly-reference/native/position.h
-          "${{ steps.ick.outputs.compiler }}" "-B${{ env.ICK_SUPPORT }}/" -std=c11 -O2 -Wall -Wextra -Werror ${{ steps.ick.outputs.link_flags }} pauly-reference/native/position-driver.c -o position-driver
-          python3 pauly-reference/native/test-position.py ./position-driver
       - name: Build and qualify the shared Android Send boundary on host
         run: |
           grease/_bin/cxx-asan/ysh scripts/test-http2.grease \
@@ -106,7 +154,6 @@ jobs:
             http2-tests
             pauly-handoff-receiver
             native-pauly-tests
-            position-driver
             import-snapshot-check
             import-ingress-check
             qualification-http2/boundary.log
