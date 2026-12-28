@@ -97,7 +97,7 @@ function checkProbe(name, protocol, text) {
   assert.ok(rows.every(r => ['event','timing','metrics','cancel_latency_ms'].includes(r[0])), 'unknown output');
   assert.equal(totals.length, 1, 'one summary');
   const m = fields(totals[0].slice(1),
-    'connections pauses peak_queue http wall_ms peak_rss_kib active_rss_kib idle_rss_kib cpu_us steps post_event_steps post_event_us pace_us log_us');
+    'connections pauses peak_queue http wall_ms peak_rss_kib active_rss_kib idle_rss_kib cpu_us steps post_event_steps post_event_us pace_us log_us active_socket_fds idle_socket_fds');
   assert.equal(m.http, version, 'negotiated protocol');
   assert.ok(m.peak_queue > 0 && m.peak_queue <= 65536, 'bounded application buffering');
   assert.equal(m.connections, mode === 'retry' ? 2 : 1, 'connection count');
@@ -107,7 +107,7 @@ function checkProbe(name, protocol, text) {
   const times = [];
   for (const r of [...events,...timings]) {
     assert.ok(/^[1-4]$/.test(r[2]) && Number(r[2]) <= expected.length &&
-      r[1] === (Number(r[2]) % 2 ? '1' : '2'), 'request/attempt ownership');
+      r[1] === (mode === 'warm' ? r[2] : Number(r[2]) % 2 ? '1' : '2'), 'request/attempt ownership');
   }
   for (const [index,[prompt,path]] of expected.entries()) {
     const attempt = index + 1;
@@ -148,7 +148,7 @@ function checkProbe(name, protocol, text) {
     ordered.push(t.terminal_us);
     assert.ok(ordered.every((v,i) => v >= 0 && (!i || v >= ordered[i-1])), 'attempt clock order ' + a);
     assert.ok(t.terminal_us <= Math.round(m.wall_ms * 1000), 'terminal within case');
-    times.push(t);
+    times.push({request:Number(timeRows[0][1]), ...t});
   }
   const connection = t => [t.engine,t.connection].join('/');
   assert.equal(times.reduce((v,t)=>v+t.new_connections,0),m.connections,'connection accounting');
@@ -163,6 +163,8 @@ function checkProbe(name, protocol, text) {
     const late = Number(name === 'late-second');
     assert.ok(times[late].header_us - times[late].submit_us >= 245000, 'delayed header attribution');
     assert.ok(times[late].header_us > times[1-late].header_us, 'delay reversal');
+    assert.ok(times[late].transfer_start_us >= 245000 &&
+              times[late].transfer_start_us > times[1-late].transfer_start_us, 'first byte attribution');
   }
   if (mode === 'slow' || mode === 'slow-poll') {
     assert.ok(m.pauses > 0 && times[0].start_us >= 500000, 'stalled stream paused');

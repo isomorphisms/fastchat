@@ -1,12 +1,15 @@
 #define _POSIX_C_SOURCE 200809L
 #include "transport.h"
 #include <curl/curl.h>
+#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 static long resident_kib(void) {
   FILE *status = fopen("/proc/self/status", "r");
@@ -16,14 +19,39 @@ static long resident_kib(void) {
   fclose(status); return value;
 }
 
-static int submit_wave(fc_transport *t, int wave, int width, const char *first, const char *second) {
+/* Count descriptors in this process, including inherited sockets, not routes
+ * or distinct connections. A partial or inaccessible snapshot is unknown. */
+static int socket_fds(void) {
+  DIR *directory = opendir("/proc/self/fd");
+  if (!directory) return -1;
+  int count = 0;
+  for (;;) {
+    errno = 0;
+    struct dirent *entry = readdir(directory);
+    if (!entry) {
+      if (errno) count = -1;
+      break;
+    }
+    if (entry->d_name[0] == '.') continue;
+    char target[64];
+    ssize_t length = readlinkat(dirfd(directory), entry->d_name, target, sizeof(target));
+    if (length < 0) { count = -1; break; }
+    if (length >= 8 && !memcmp(target, "socket:[", 8)) ++count;
+  }
+  closedir(directory);
+  return count;
+}
+
+static int submit_wave(fc_transport *t, int wave, int width, int fresh_requests,
+                       const char *first, const char *second) {
   for (int request = 1; request <= width; ++request) {
     int attempt = request + 2 * wave;
     char payload[96];
     int length = snprintf(payload, sizeof(payload), "{\"prompt\":\"%s\",\"attempt\":%d}",
                           request == 1 ? "alpha" : "beta", attempt);
     if (length < 0 || (size_t)length >= sizeof(payload) ||
-        fc_submit(t, request, attempt, request == 1 ? first : second, payload, (size_t)length))
+        fc_submit(t, fresh_requests ? attempt : request, attempt,
+                  request == 1 ? first : second, payload, (size_t)length))
       return -1;
   }
   return 0;
@@ -77,8 +105,9 @@ static int run_case(fc_transport *t, const char *first, const char *second, cons
   int cancelled = 0, finished = 0, wave = 0, after_event = 0;
   int64_t steps = 0, post_event_steps = 0, post_event_us = 0, pace_us = 0, log_us = 0;
   long active_rss = -1;
+  int sampled = 0, active_sockets = -1, bad_terminal = 0;
   int64_t origin = fc_clock_us();
-  if (origin < 0 || submit_wave(t, wave, width, first, second)) return 2;
+  if (origin < 0 || submit_wave(t, wave, width, 0, first, second)) return 2;
   if (slow && fc_hold_reader(t, 1, 1, origin + 500000)) return 3;
   while (finished < width && fc_clock_us() - origin < 35000000) {
     int64_t before = fc_clock_us();
@@ -89,7 +118,11 @@ static int run_case(fc_transport *t, const char *first, const char *second, cons
       ++post_event_steps;
       post_event_us += fc_clock_us() - before;
     }
-    if (!wave && active_rss < 0 && fc_active_responses(t) == width) active_rss = resident_kib();
+    if (!wave && !sampled && fc_active_responses(t) == width) {
+      active_rss = resident_kib();
+      active_sockets = socket_fds();
+      sampled = 1;
+    }
     fc_event event;
     after_event = fc_next(t, &event);
     if (!after_event) continue;
@@ -102,12 +135,16 @@ static int run_case(fc_transport *t, const char *first, const char *second, cons
     if (event.kind >= FC_COMPLETED && print_timing(t, &event, origin)) return 3;
     log_us += fc_clock_us() - before;
     if (event.kind >= FC_COMPLETED) {
-      if (!wave && ((retry && event.kind != FC_UNCERTAIN) || (warm && event.kind != FC_COMPLETED)))
-        return 3;
+      const char *path = event.request == 1 ? first : second;
+      fc_event_kind expected = FC_COMPLETED;
+      if (!wave && (retry || !strcmp(path, "/reset") || !strcmp(path, "/incomplete")))
+        expected = FC_UNCERTAIN;
+      else if (cancel && event.request == 1) expected = FC_CANCELLED;
+      if (event.kind != expected) bad_terminal = 1;
       ++finished;
-      if (finished == width && (retry || warm) && !wave) {
+      if (finished == width && (retry || warm) && !wave && !bad_terminal) {
         ++wave;
-        if (submit_wave(t, wave, width, "/stream", "/stream")) return 3;
+        if (submit_wave(t, wave, width, warm, "/stream", "/stream")) return 3;
         finished = 0;
       }
     }
@@ -125,21 +162,77 @@ static int run_case(fc_transport *t, const char *first, const char *second, cons
   if (getrusage(RUSAGE_SELF, &usage)) return 3;
   int64_t cpu_us = ((int64_t)usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) * 1000000 +
                    usage.ru_utime.tv_usec + usage.ru_stime.tv_usec;
+  long idle_rss = finished == width ? resident_kib() : -1;
+  int idle_sockets = finished == width ? socket_fds() : -1;
   printf("metrics\tconnections=%llu\tpauses=%llu\tpeak_queue=%llu\thttp=%ld"
          "\twall_ms=%.3f\tpeak_rss_kib=%ld\tactive_rss_kib=%ld\tidle_rss_kib=%ld"
          "\tcpu_us=%lld\tsteps=%lld\tpost_event_steps=%lld\tpost_event_us=%lld"
-         "\tpace_us=%lld\tlog_us=%lld\n",
+         "\tpace_us=%lld\tlog_us=%lld\tactive_socket_fds=%d\tidle_socket_fds=%d\n",
          (unsigned long long)metrics.new_connections, (unsigned long long)metrics.pauses,
          (unsigned long long)metrics.peak_queued_bytes, metrics.negotiated_http,
-         elapsed_us ÷ 1000.0, usage.ru_maxrss, active_rss, resident_kib(),
+         elapsed_us ÷ 1000.0, usage.ru_maxrss, active_rss, idle_rss,
          (long long)cpu_us, (long long)steps, (long long)post_event_steps,
-         (long long)post_event_us, (long long)pace_us, (long long)log_us);
+         (long long)post_event_us, (long long)pace_us, (long long)log_us,
+         active_sockets, idle_sockets);
   if (fflush(stdout) || ferror(stdout)) return 3;
-  return finished == width ? 0 : 4;
+  return finished == width && !bad_terminal ? 0 : 4;
+}
+
+/* Both fixture servers share the certificate and port, over TCP and UDP.
+ * Re-exec this very probe for every trial, before the parent initializes curl.
+ * Each child starts with fresh process accounting, caches and connections. */
+static int trial(char **argv, char *protocol, char *path, char *mode) {
+  char *args[] = {argv[0], argv[1], argv[2], protocol, path, "/stream", mode, NULL};
+  pid_t child = fork();
+  if (child < 0) { perror("fork"); return 125; }
+  if (!child) {
+    execv("/proc/self/exe", args);
+    perror("execv probe");
+    _exit(126);
+  }
+  int status;
+  while (waitpid(child, &status, 0) < 0) {
+    if (errno == EINTR) continue;
+    perror("waitpid");
+    return 125;
+  }
+  if (WIFEXITED(status)) return WEXITSTATUS(status);
+  return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 125;
+}
+
+static int paired(char **argv) {
+  static const char *const orders[] = {"23", "32", "32", "23"};
+  static const struct { const char *name; char *path, *mode; } cases[] = {
+    {"single", "/stream", "single"},
+    {"multiplex", "/stream", "normal"},
+    {"warm", "/stream", "warm"},
+    {"cancel", "/stream", "cancel"},
+    {"loss-retry", "/close", "retry"},
+    {"slow-consumer", "/large", "slow"}
+  };
+  int failed = 0;
+  for (size_t pair = 0; pair < sizeof(orders) ÷ sizeof(orders[0]); ++pair) {
+    for (size_t i = 0; i < sizeof(cases) ÷ sizeof(cases[0]); ++i) {
+      for (int arm = 0; arm < 2; ++arm) {
+        char protocol[] = {orders[pair][arm], '\0'};
+        printf("trial\t%zu\t%s\t%s\n", pair, protocol, cases[i].name);
+        if (fflush(stdout) || ferror(stdout)) return 3;
+        int code = trial(argv, protocol, cases[i].path, cases[i].mode);
+        printf("exit\t%d\n", code);
+        if (fflush(stdout) || ferror(stdout)) return 3;
+        if (code) failed = 1;
+      }
+    }
+  }
+  return failed;
 }
 
 int main(int argc, char **argv) {
-  if (argc != 7) { fprintf(stderr, "usage: probe origin ca protocol path1 path2 mode\n"); return 2; }
+  if (argc == 4 && !strcmp(argv[3], "paired")) return paired(argv);
+  if (argc != 7) {
+    fprintf(stderr, "usage: probe origin ca paired | probe origin ca protocol path1 path2 mode\n");
+    return 2;
+  }
   if (curl_global_init(CURL_GLOBAL_DEFAULT)) return 2;
   fc_transport *t = fc_open(argv[1], argv[2], atoi(argv[3]));
   if (!t) {

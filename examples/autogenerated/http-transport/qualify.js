@@ -29,7 +29,7 @@ async function withCertificate(output,callback) {
     const made = spawnSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-keyout',key,
       '-out',cert,'-days','2','-subj','/CN=localhost','-addext','subjectAltName=DNS:localhost,IP:127.0.0.1']);
     assert.equal(made.status,0,String(made.stderr));
-    fs.copyFileSync(cert,path.join(output,'fixture-cert.pem'));
+    fs.copyFileSync(cert,path.join(output,process.env.FC_TYPED_ONLY === '1'?'core-cert.pem':'fixture-cert.pem'));
     return await callback({cert,key});
   } finally { fs.rmSync(temp,{force:true,recursive:true}); }
 }
@@ -100,5 +100,5 @@ async function qualify() {
     },null,2)+'\n');
   });
 }
-module.exports = {withCertificate,runCase,digest};
+module.exports = {capture,withCertificate,digest};
 if (require.main === module) qualify().catch(error=>{console.error(error); process.exitCode=1;});

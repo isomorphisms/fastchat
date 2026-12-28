@@ -1,5 +1,7 @@
 # H3 versus H2 — same native configuration and fixture semantics
 
+> Historical measurements from October 7. The [current experiment](../../transport/README.md) records attempts separately and uses a corrected typed reference. Use the matching build artifacts for current sizes and results.
+
 This is a reproducible protocol experiment plus build-size comparison. It does
 not answer whether H3 improves the physical MIRO A1: that portion is
 **BLOCKED/NOT_RUN**. Both branches are independently rooted at

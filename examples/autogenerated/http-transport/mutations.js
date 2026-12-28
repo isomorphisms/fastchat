@@ -6,6 +6,23 @@ const path = require('node:path');
 const {checkProbe,checkWire} = require('./observations.js');
 const [directory,protocol,phase] = process.argv.slice(2);
 const read = file => fs.readFileSync(path.join(directory,file),'utf8');
+if (protocol === 'retry-source') {
+  const source = read('FastChatCore.idric');
+  const pair = /\(append_event\s+canonical_event\s+\(append_event \(retry_requested wanted\) log\)\)/g;
+  assert.equal(source.match(pair)?.length,1,'expected one retry append');
+  const changes = {
+    missing: '(append_event canonical_event log)',
+    duplicate: '(append_event canonical_event (append_event (retry_requested wanted) (append_event (retry_requested wanted) log)))',
+    reversed: '(append_event (retry_requested wanted) (append_event canonical_event log))'
+  };
+  for (const [name,line] of Object.entries(changes)) {
+    const out = path.join(directory,name);
+    fs.mkdirSync(out);
+    fs.writeFileSync(path.join(out,'FastChatCore.idric'),source.replace(pair,line));
+    fs.writeFileSync(path.join(out,'FastChatCoreTests.idric'),read('FastChatCoreTests.idric'));
+  }
+  process.exit(0);
+}
 function reject(label, check, original, changed, why) {
   check(original);
   assert.notEqual(original,changed,'mutation must apply: '+label);
@@ -24,6 +41,10 @@ function wire(name) {
     reject('equal count replacement '+name,check,log,log.replace(last,lines[2]),/complete request bodies/);
   if (name === 'core' || name === 'path-loss-retry')
     reject('all submissions missing '+name,check,log,log.replace(/^request\t.*$/gm,''),/server POST count/);
+  if (name === 'core' || name === 'path-loss-retry') {
+    const session = log.match(/^session\t.*$/gm).at(-1);
+    reject('no reconnect '+name,check,log,log.replace(session,''),/session count/);
+  }
 }
 if (phase === 'loss') {
   wire('path-loss-retry');
@@ -40,6 +61,13 @@ if (phase === 'loss') {
   reject('reordered chunks',check,input,input.replace(/beta:2:[02]/g,t=>t.endsWith('0')?'beta:2:2':'beta:2:0'),/ordered data/);
   reject('absent clock',check,input,without(/\theader_us=\d+/),/required field header_us/);
   reject('impossible first text',check,input,input.replace(/text_us=\d+/,'text_us=-1'),/clock order/);
+  for (const name of ['late-first','late-second']) {
+    const source = read(name+'.tsv');
+    const clocks = source.match(/transfer_start_us=\d+/g);
+    assert.equal(clocks.length,2);
+    reject('swapped first bytes '+name,s=>checkProbe(name,protocol,s),source,
+      source.replace(/transfer_start_us=\d+/g,()=>clocks.pop()),/first byte attribution/);
+  }
   const retry = read('loss-retry.tsv');
   reject('stale attempt',s=>checkProbe('loss-retry',protocol,s),retry,
     retry.replace('event\t1\t3\t2\t','event\t1\t1\t2\t'),/terminal|chunk|ordered data/);

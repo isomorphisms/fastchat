@@ -1,5 +1,7 @@
 # H3 evidence — 2026-10-07
 
+> Historical measurements from October 7. The [current experiment](../../transport/README.md) records attempts separately and uses a corrected typed reference. Use the matching build artifacts for current sizes and results.
+
 Base: `b49f0f7083d2d034ba76b910a43592d6d07bd18b`, independently fetched `main`.
 Branch: `sun/transport-http3`. H2 was inspected and its common adapter, core,
 framing and payload semantics reused without a Git ancestry dependency.

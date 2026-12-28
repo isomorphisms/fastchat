@@ -50,6 +50,18 @@ build/exec/reference-core 2>&1 | tee "$evidence/reference-core.txt"
 rg -x 'PASS fastchat idric core' "$evidence/reference-core.txt"
 if rg 'Error:|FAIL' "$evidence/reference-core.txt" { exit 1 }
 
+if (protocol === '2') {
+  node "$sources/mutations.js" "$staging" retry-source
+  for change in missing duplicate reversed {
+    cd "$staging/$change"
+    compile_program FastChatCoreTests "retry-$change"
+    "build/exec/retry-$change" 2>&1 | tee "$evidence/retry-$change.txt"
+    rg -x 'FAIL canonical retry_requested order' "$evidence/retry-$change.txt"
+    if rg 'PASS fastchat idric core' "$evidence/retry-$change.txt" { exit 1 }
+    echo "REJECT $change retry decision"
+  }
+  cd "$staging"
+}
 compile_program TransportCoreTest transport-core
 node "$sources/qualify.js" "$native/fastchat-transport-probe" "$protocol" \
   "$evidence" "$python" "$staging/build/exec/transport-core" 2>&1 | tee "$evidence/suite.txt"
