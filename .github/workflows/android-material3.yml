@@ -12,6 +12,7 @@ concurrency:
 jobs:
   host-and-package:
     runs-on: ubuntu-24.04
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -30,15 +31,33 @@ jobs:
           gradle-version: '8.9'
       - name: Provision SDK on the build host
         run: sdkmanager 'platforms;android-34' 'build-tools;34.0.0'
-      - name: Host semantics, controller, UI test compilation, and signed package
-        run: gradle --no-daemon -p android-material3 :core:test :app:testDebugUnitTest :app:assembleDebugAndroidTest :app:verifyM3Apk
+      - name: Test the host core and verify the A1 release and matched debug test pair
+        run: gradle --no-daemon -p android-material3 :core:test :app:testDebugUnitTest :app:verifyM3Apk
+      - name: Allow the hosted runner to use KVM
+        run: sudo chown "$USER" /dev/kvm
+      - name: Run the debug screen tests on an API 34 x86_64 emulator
+        timeout-minutes: 15
+        uses: reactivecircus/android-emulator-runner@bc6881294d70f2a1aaa232c6811e34c993376731
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_4
+          emulator-port: 5554
+          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          disable-spellchecker: true
+          enable-hw-keyboard: true
+          script: gradle --no-daemon -p android-material3 :app:runM3EmulatorTests
       - name: Preserve exact-head package and test evidence
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: fastchat-m3-a1-${{ github.event.pull_request.head.sha || github.sha }}
           if-no-files-found: error
           path: |
             android-material3/app/build/outputs/apk/release/app-release.apk
+            android-material3/app/build/outputs/apk/debug/app-debug.apk
             android-material3/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
             android-material3/app/build/reports/
             android-material3/core/build/reports/

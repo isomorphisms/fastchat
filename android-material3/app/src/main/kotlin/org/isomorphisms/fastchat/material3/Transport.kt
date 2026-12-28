@@ -12,7 +12,7 @@ interface Transport {
 }
 class DeterministicTransport : Transport {
     override fun events(request: ModelRequest) = flow {
-        for (event in Fixtures.events(request)) { delay(80); emit(event) }
+        for (event in Fixtures.events(request)) { delay(Fixtures.intervalMillis(request)); emit(event) }
     }
     override suspend fun cancel(request: RequestId, attempt: AttemptId) = Unit
 }

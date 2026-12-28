@@ -19,25 +19,47 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.*
 import org.isomorphisms.fastchat.core.*
 
-@Composable
-fun ConversationScreen(controller: ChatController) {
-    val state by controller.state.collectAsStateWithLifecycle()
-    ConversationContent(state, controller::send, controller::cancel, controller::retry, controller::loadLongThread)
+class SendSlot(private val scope: CoroutineScope) {
+    class Submission(val revision: Long, val result: Deferred<Boolean>)
+    var pending by mutableStateOf<Submission?>(null)
+        private set
+    fun begin(revision: Long, text: String, send: suspend (String) -> Boolean) {
+        if (pending == null) pending = Submission(revision, scope.async { send(text) })
+    }
+    fun finish(submission: Submission) { if (pending === submission) pending = null }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ConversationScreen(controller: ChatController, slot: SendSlot, title: String) {
+    val state by controller.state.collectAsStateWithLifecycle()
+    ConversationContent(state, controller::send, { r, a -> controller.cancel(r, a) },
+        { r, a -> controller.retry(r, a) }, controller::loadLongThread, slot, title, controller::dismissNotice)
+}
+
 @Composable
 fun ConversationContent(state: ScreenState, onSend: suspend (String) -> Boolean,
-    onCancel: (RequestId) -> Unit, onRetry: (RequestId) -> Unit, onLongThread: () -> Unit) {
-    // Preserve the actual editing value (selection and composing region), without filtering IME updates.
+    onCancel: (RequestId, AttemptId) -> Unit, onRetry: (RequestId, AttemptId) -> Unit, onLongThread: () -> Unit,
+    slot: SendSlot? = null, title: String = "FastChat", dismiss: () -> Unit = {}) {
     var draft by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
-    var submitting by remember { mutableStateOf(false) }
+    var revision by rememberSaveable { mutableLongStateOf(0L) }
     val scope = rememberCoroutineScope()
+    val sending = slot ?: remember(scope) { SendSlot(scope) }
     val listState = rememberLazyListState()
     var followLatest by rememberSaveable { mutableStateOf(true) }
+    val pending = sending.pending
+    LaunchedEffect(pending) {
+        if (pending != null) {
+            val admitted = pending.result.await()
+            if (admitted && sending.pending === pending && revision == pending.revision) {
+                draft = TextFieldValue()
+                followLatest = true
+            }
+            sending.finish(pending)
+        }
+    }
     LaunchedEffect(listState) {
         listState.interactionSource.interactions.collect { interaction ->
             if (interaction is DragInteraction.Start) followLatest = false
@@ -48,54 +70,62 @@ fun ConversationContent(state: ScreenState, onSend: suspend (String) -> Boolean,
         if (followLatest && state.messages.isNotEmpty() && !listState.isScrollInProgress)
             listState.scrollToItem(state.messages.lastIndex)
     }
-    Scaffold(topBar = { TopAppBar(title = { Column { Text("FastChat"); Text("Demo provider", style = MaterialTheme.typography.labelMedium) } }) }) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding).imePadding()) {
-            when {
-                state.loading -> Text("Opening history…", Modifier.padding(16.dp))
-                state.error != null -> Text(state.error, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
-                state.messages.isEmpty() -> Column(Modifier.padding(16.dp)) {
-                    Text("Send a message to try the local demo. /fail shows a provider failure; /uncertain shows delivery uncertainty.")
-                    TextButton(onClick = onLongThread, enabled = !state.loadingFixture) {
-                        Text(if (state.loadingFixture) "Loading sample…" else "Load long sample thread")
-                    }
+    Column(Modifier.fillMaxSize()) {
+        Text("$title · Local demo", style = MaterialTheme.typography.labelMedium,
+            modifier = Modifier.padding(horizontal = 12.dp))
+        state.notice?.let { message ->
+            TextButton(onClick = dismiss) { Text("$message  Dismiss") }
+        }
+        when {
+            state.loading -> Text("Opening history…", Modifier.padding(16.dp))
+            state.error != null -> Text(state.error, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
+            state.messages.isEmpty() -> Column(Modifier.padding(16.dp)) {
+                Text(":short for a reply, :lost to try a retry, :fail for a failure.", style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = onLongThread, enabled = !state.loadingFixture) {
+                    Text(if (state.loadingFixture) "Loading sample…" else "Load long sample thread")
                 }
             }
-            LazyColumn(state = listState, modifier = Modifier.weight(1f).fillMaxWidth().testTag("messages"),
-                contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(state.messages, key = { it.key }) { message -> MessageCard(message, onCancel, onRetry) }
-            }
-            if (!followLatest && state.messages.isNotEmpty()) TextButton(onClick = { followLatest = true }) { Text("Latest messages") }
-            Row(Modifier.fillMaxWidth().padding(8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = draft, onValueChange = { draft = it }, label = { Text("Message") },
-                    minLines = 1, maxLines = 5, modifier = Modifier.weight(1f).testTag("composer"))
-                Button(enabled = !state.loading && state.error == null && !state.loadingFixture && !submitting && draft.text.isNotBlank(),
-                    modifier = Modifier.testTag("send"), onClick = {
-                        val submitted = draft
-                        submitting = true
-                        scope.launch {
-                            try {
-                                if (onSend(submitted.text)) {
-                                    if (draft == submitted) draft = TextFieldValue()
-                                    followLatest = true
-                                }
-                            } finally { submitting = false }
-                        }
-                    }) { Text("Send") }
-            }
+        }
+        LazyColumn(state = listState, modifier = Modifier.weight(1f).fillMaxWidth().testTag("messages"),
+            contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(state.messages, key = { it.key }) { message -> MessageCard(message, onCancel, onRetry) }
+        }
+        if (!followLatest && state.messages.isNotEmpty()) TextButton(onClick = { followLatest = true }) { Text("Latest messages") }
+        Row(Modifier.fillMaxWidth().padding(8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(value = draft, onValueChange = { if (draft.text != it.text) revision++; draft = it }, label = { Text("Message") },
+                minLines = 1, maxLines = 5, modifier = Modifier.weight(1f).testTag("composer"))
+            Button(enabled = !state.loading && state.error == null && !state.loadingFixture && pending == null && draft.text.isNotBlank(),
+                modifier = Modifier.testTag("send"), onClick = {
+                    sending.begin(revision, draft.text, onSend)
+                }) { Text("Send") }
         }
     }
 }
 
 @Composable
-private fun MessageCard(message: Message, onCancel: (RequestId) -> Unit, onRetry: (RequestId) -> Unit) {
+private fun MessageCard(message: Message, onCancel: (RequestId, AttemptId) -> Unit, onRetry: (RequestId, AttemptId) -> Unit) {
     val clipboard = LocalClipboardManager.current
     Card(colors = CardDefaults.cardColors(containerColor = if (message.fromUser)
         MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer)) {
         Column(Modifier.fillMaxWidth().padding(12.dp)) {
             Text(if (message.fromUser) "You" else "Assistant", style = MaterialTheme.typography.labelLarge)
-            if (message.text.isNotEmpty()) {
-                MarkdownText(message.text)
-                TextButton(onClick = { clipboard.setText(AnnotatedString(message.text)) }) { Text("Copy") }
+            // Remember only composed rows. Scrolling off screen releases the resolved body.
+            val body = message.body
+            val resolved = if (body == null) Result.success(message.inlineText) else key(body) {
+                produceState<Result<String>?>(null, body) {
+                    value = withContext(Dispatchers.IO) { runCatching { body.read() } }
+                }.value
+            }
+            when {
+                resolved == null -> Text("Reading reply…")
+                resolved.isFailure -> Text("Cannot read saved reply", color = MaterialTheme.colorScheme.error)
+                else -> {
+                    val text = resolved.getOrThrow()
+                    if (text.isNotEmpty()) {
+                        MarkdownText(text)
+                        TextButton(onClick = { clipboard.setText(AnnotatedString(text)) }) { Text("Copy") }
+                    }
+                }
             }
             if (!message.fromUser) {
                 val label = when (message.phase) {
@@ -110,10 +140,10 @@ private fun MessageCard(message: Message, onCancel: (RequestId) -> Unit, onRetry
                 Text(label, style = MaterialTheme.typography.labelMedium,
                     color = if (message.phase in setOf(Phase.Failed, Phase.Uncertain)) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
                 if (message.phase == Phase.Submitted || message.phase == Phase.Streaming)
-                    TextButton(onClick = { onCancel(message.request) }) { Text("Stop") }
+                    TextButton(onClick = { onCancel(message.request, message.attempt) }) { Text("Stop") }
                 if (message.phase == Phase.Uncertain) {
                     Text("Retry may duplicate work at the provider.", style = MaterialTheme.typography.bodySmall)
-                    TextButton(onClick = { onRetry(message.request) }) { Text("Retry explicitly") }
+                    TextButton(onClick = { onRetry(message.request, message.attempt) }) { Text("Retry explicitly") }
                 }
             }
         }

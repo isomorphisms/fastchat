@@ -16,7 +16,7 @@ android {
         versionCode = 1
         versionName = "0.1.0-m3"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        ndk { abiFilters += "armeabi-v7a" }
+        testApplicationId = "org.isomorphisms.fastchat.material3.debug.test"
     }
     signingConfigs {
         create("publicDevelopment") {
@@ -27,8 +27,13 @@ android {
         }
     }
     buildTypes {
-        debug { signingConfig = signingConfigs.getByName("publicDevelopment") }
+        debug {
+            applicationIdSuffix = ".debug"
+            signingConfig = signingConfigs.getByName("publicDevelopment")
+            ndk { abiFilters += setOf("armeabi-v7a", "x86_64") }
+        }
         release {
+            ndk { abiFilters += "armeabi-v7a" }
             isMinifyEnabled = true
             isShrinkResources = true
             signingConfig = signingConfigs.getByName("publicDevelopment")
@@ -60,24 +65,55 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
 
+val m3Id = "org.isomorphisms.fastchat.material3"
+val m3Runner = "androidx.test.runner.AndroidJUnitRunner"
+val debugApk = layout.buildDirectory.file("outputs/apk/debug/app-debug.apk")
+val testApk = layout.buildDirectory.file("outputs/apk/androidTest/debug/app-debug-androidTest.apk")
+val pairReceipt = layout.buildDirectory.file("reports/m3-debug-pair.tsv")
+
+fun apkDigest(apk: File) = MessageDigest.getInstance("SHA-256")
+    .digest(apk.readBytes()).joinToString("") { "%02x".format(it) }
+
+fun runTool(vararg args: String): String {
+    val process = ProcessBuilder(*args).redirectErrorStream(true).start()
+    val output = process.inputStream.bufferedReader().readText()
+    check(process.waitFor() == 0) { "${args.first()} failed: $output" }
+    return output
+}
+
 tasks.register("verifyM3Apk") {
-    dependsOn("assembleRelease")
+    dependsOn("assembleRelease", "assembleDebug", "assembleDebugAndroidTest")
     doLast {
         val apk = layout.buildDirectory.file("outputs/apk/release/app-release.apk").get().asFile
-        fun runTool(vararg args: String): String {
-            val process = ProcessBuilder(*args).redirectErrorStream(true).start()
-            val output = process.inputStream.bufferedReader().readText()
-            check(process.waitFor() == 0) { output }
-            return output
-        }
         val tools = android.sdkDirectory.resolve("build-tools/34.0.0")
-        val signer = runTool(tools.resolve("apksigner").path, "verify", "--verbose", "--print-certs", apk.path)
+        val aapt = tools.resolve("aapt2").path
         val expected = "aa9151e3922fa4795987c3655bc7aa4712620f1d94c24a2075acd7b29d8ac86e"
-        val certificates = Regex("Signer #\\d+ certificate SHA-256 digest: ([a-f0-9]+)").findAll(signer).map { it.groupValues[1] }.toList()
-        check(certificates == listOf(expected)) { "Unexpected development signer: $signer" }
-        val badging = runTool(tools.resolve("aapt2").path, "dump", "badging", apk.path)
-        check(badging.contains("package: name='org.isomorphisms.fastchat.material3' versionCode='1'")) { badging }
-        check(badging.contains("sdkVersion:'26'") && badging.contains("targetSdkVersion:'34'")) { badging }
+        fun verifyIdentity(file: File, id: String, debug: Boolean, test: Boolean = false) {
+            val signer = runTool(tools.resolve("apksigner").path, "verify", "--verbose", "--print-certs", file.path)
+            val certificates = Regex("Signer #\\d+ certificate SHA-256 digest: ([a-f0-9]+)")
+                .findAll(signer).map { it.groupValues[1] }.toList()
+            check(certificates == listOf(expected)) { "Unexpected development signer: $signer" }
+            val badging = runTool(aapt, "dump", "badging", file.path)
+            check(badging.contains("package: name='$id'")) { badging }
+            check((badging.contains("sdkVersion:'26'") || badging.contains("minSdkVersion:'26'")) &&
+                badging.contains("targetSdkVersion:'34'")) { badging }
+            check(badging.contains("application-debuggable") == debug) { badging }
+            // AGP's generated instrumentation manifest has no version of its own.
+            if (!test) check(badging.contains("versionCode='1' versionName='0.1.0-m3'")) { badging }
+        }
+        verifyIdentity(apk, m3Id, debug = false)
+        val debug = debugApk.get().asFile
+        val test = testApk.get().asFile
+        verifyIdentity(debug, "$m3Id.debug", debug = true)
+        verifyIdentity(test, "$m3Id.debug.test", debug = true, test = true)
+        val manifest = runTool(aapt, "dump", "xmltree", "--file", "AndroidManifest.xml", test.path)
+        check(manifest.lineSequence().any { it.contains(":targetPackage") && it.contains("\"$m3Id.debug\"") } &&
+            manifest.lineSequence().any { it.contains(":name") && it.contains("\"$m3Runner\"") }) { manifest }
+        ZipFile(debug).use { zip ->
+            for (abi in listOf("armeabi-v7a", "x86_64")) {
+                check(zip.getEntry("lib/$abi/libandroidx.graphics.path.so") != null) { "Debug APK missing $abi graphics payload" }
+            }
+        }
         val nativeSizes = mutableListOf<String>()
         val nativeEntries = ZipFile(apk).use { zip ->
             zip.entries().asSequence().filter { it.name.startsWith("lib/") && it.name.endsWith(".so") }.map { entry ->
@@ -95,14 +131,71 @@ tasks.register("verifyM3Apk") {
                 entry.name
             }.toList()
         }
-        check(nativeEntries.all { it.startsWith("lib/armeabi-v7a/") }) { "Unexpected native ABI: $nativeEntries" }
-        val digest = MessageDigest.getInstance("SHA-256").digest(apk.readBytes()).joinToString("") { "%02x".format(it) }
+        check("lib/armeabi-v7a/libandroidx.graphics.path.so" in nativeEntries &&
+            nativeEntries.all { it.startsWith("lib/armeabi-v7a/") }) { "Missing or unexpected A1 payload: $nativeEntries" }
+        val digest = apkDigest(apk)
         val source = runTool("git", "-C", rootProject.projectDir.parentFile.path, "rev-parse", "HEAD").trim()
         val dirty = runTool("git", "-C", rootProject.projectDir.parentFile.path, "status", "--porcelain").isNotBlank()
         val receipt = layout.buildDirectory.file("reports/m3-artifact.tsv").get().asFile
         receipt.parentFile.mkdirs()
         receipt.resolveSibling("m3-native-sizes.tsv").writeText("path\tpre_strip_bytes\tapk_native_bytes\n" + nativeSizes.joinToString("\n") + "\n")
         receipt.writeText("field\tvalue\nsource_commit\t$source\nsource_dirty\t$dirty\napk_bytes\t${apk.length()}\napk_sha256\t$digest\nsigner_sha256\t$expected\napplication_id\torg.isomorphisms.fastchat.material3\nversion_code\t1\nabi\tarmeabi-v7a\nnative_entries\t${nativeEntries.joinToString(",")}\nbuild\tPASS\npackage\tPASS\ninstallation\tNOT_RUN\nlaunch\tNOT_RUN\nphysical_miro_a1\tNOT_RUN\n")
+        pairReceipt.get().asFile.writeText(buildString {
+            appendLine("field\tvalue")
+            appendLine("source_commit\t$source")
+            appendLine("source_dirty\t$dirty")
+            appendLine("target_variant\tdebug")
+            appendLine("target_package\t$m3Id.debug")
+            appendLine("target_version_code\t1")
+            appendLine("target_version_name\t0.1.0-m3")
+            appendLine("target_sha256\t${apkDigest(debug)}")
+            appendLine("test_variant\tdebugAndroidTest")
+            appendLine("test_package\t$m3Id.debug.test")
+            appendLine("test_runner\t$m3Runner")
+            appendLine("test_sha256\t${apkDigest(test)}")
+            appendLine("shared_signer_sha256\t$expected")
+        })
         println(receipt.readText())
+        println(pairReceipt.get().asFile.readText())
+    }
+}
+
+// Consume the exact verified pair without rebuilding it or resolving the Gradle device-test stack.
+tasks.register("runM3EmulatorTests") {
+    doLast {
+        val receipt = pairReceipt.get().asFile
+        val fields = receipt.readLines().associate { it.substringBefore('\t') to it.substringAfter('\t') }
+        val debug = debugApk.get().asFile
+        val test = testApk.get().asFile
+        check(fields["source_commit"] == runTool("git", "-C", rootProject.projectDir.path, "rev-parse", "HEAD").trim())
+        check(fields["target_sha256"] == apkDigest(debug) && fields["test_sha256"] == apkDigest(test))
+        fun adb(vararg args: String) = runTool(android.sdkDirectory.resolve("platform-tools/adb").path,
+            "-s", "emulator-5554", *args).trim()
+        val sdk = adb("shell", "getprop", "ro.build.version.sdk")
+        val abi = adb("shell", "getprop", "ro.product.cpu.abi")
+        val fingerprint = adb("shell", "getprop", "ro.build.fingerprint")
+        val emulator = listOf("ro.boot.qemu", "ro.kernel.qemu").any { adb("shell", "getprop", it) == "1" }
+        check(sdk == "34" && abi == "x86_64" && emulator) {
+            "Expected the API 34 x86_64 emulator, found $sdk $abi $fingerprint"
+        }
+        for (file in listOf(debug, test)) {
+            val installed = adb("install", "-r", "-t", file.path)
+            check(installed.lineSequence().any { it.trim() == "Success" }) { installed }
+        }
+        val component = "$m3Id.debug.test/$m3Runner"
+        val runners = adb("shell", "pm", "list", "instrumentation")
+        check(runners.contains("instrumentation:$component (target=$m3Id.debug)")) { runners }
+        val output = adb("shell", "am", "instrument", "-w", "-r", component)
+        receipt.resolveSibling("m3-instrumentation.txt").writeText(output)
+        println(output)
+        // Android's shell can exit zero on test failure, a runner crash, or an empty suite.
+        val count = Regex("""(?m)^OK \(([1-9]\d*) tests?\)\s*$""").find(output)?.groupValues?.get(1)?.toInt()
+        val codes = Regex("""(?m)^INSTRUMENTATION_STATUS_CODE: (-?\d+)""").findAll(output)
+            .map { it.groupValues[1].toInt() }.toList()
+        check(count != null && codes.count { it == 0 } == count && codes.all { it == 1 || it == 0 } &&
+            output.endsWith("INSTRUMENTATION_CODE: -1")) { "No complete passing instrumentation run" }
+        receipt.resolveSibling("m3-emulator.tsv").writeText(receipt.readText() +
+            "emulator_api\t$sdk\nemulator_abi\t$abi\nemulator_fingerprint\t$fingerprint\n" +
+            "passed_tests\t$count\nemulator_instrumentation\tPASS\nphysical_miro_a1\tNOT_RUN\n")
     }
 }
