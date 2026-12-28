@@ -8,6 +8,9 @@ import java.nio.charset.CodingErrorAction
 import java.nio.file.StandardOpenOption
 import java.util.zip.CRC32
 
+/** An application may display only fully validated commands preceding a refused tail. */
+class RefusedTail(val prefix: State, cause: Exception) : IllegalStateException(cause.message, cause)
+
 /** FCM2 protects the length independently, before recovery may trim a short final payload. */
 class FileEventStore(
     directory: File,
@@ -16,6 +19,7 @@ class FileEventStore(
     private val syncDirectory: (File) -> Unit = { FileChannel.open(it.toPath(), StandardOpenOption.READ).use { channel -> channel.force(true) } },
     private val writeFrame: (RandomAccessFile, ByteArray) -> Unit = { file, bytes -> file.write(bytes) },
     private val syncFile: (RandomAccessFile) -> Unit = { it.fd.sync() },
+    private val exposeValidPrefix: Boolean = false,
 ) : EventStore {
     private val path = File(directory, "conversation-${conversation.value}.fclog").canonicalFile
     private val file: RandomAccessFile
@@ -82,7 +86,12 @@ class FileEventStore(
             // An earlier failed create/sync may have left an empty file at this path.
             if (file.length() == 0L) { syncFile(file); syncDirectory(directory) }
             replay()
-        } catch (failure: Throwable) { close(); throw failure }
+        } catch (failure: Throwable) {
+            close()
+            val prefix = recovered
+            if (exposeValidPrefix && failure is Exception && prefix != null) throw RefusedTail(prefix, failure)
+            throw failure
+        }
     }
     private fun frameHeader(header: ByteBuffer, offset: Long, firstIndex: Int): Frame {
         val magic = header.int
@@ -161,6 +170,7 @@ class FileEventStore(
             val batch = decode(frame, ByteArray(frame.length).also(file::readFully), 0)
             state = state.applyBatch(batch, this::chunk)
             publish(frame, batch.size)
+            recovered = state
             boundary = file.filePointer
         }
         if (boundary != end) { file.setLength(boundary); syncFile(file) }

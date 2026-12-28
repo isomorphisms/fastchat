@@ -37,7 +37,7 @@ jobs:
         run: sudo chown "$USER" /dev/kvm
       - name: Run the debug screen tests on an API 34 x86_64 emulator
         timeout-minutes: 15
-        uses: reactivecircus/android-emulator-runner@bc6881294d70f2a1aaa232c6811e34c993376731
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
           api-level: 34
           target: google_apis

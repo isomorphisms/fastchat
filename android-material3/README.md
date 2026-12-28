@@ -23,6 +23,12 @@ Activity recreation and having no visible renderer. Android may still kill the
 process; replay then durably records uncertainty for any active attempt. No
 foreground service or claim of guaranteed background execution is introduced.
 
+Choose **One chat**, **Mirror** (a second view on the same journal) or
+**Two chats** (different journals and delivery authorities in one process).
+Each view keeps its own draft and reading position. The second conversation
+opens on first use. Switching back hides it and leaves its acquisition alive.
+Use a fresh process for a cold single-chat measurement.
+
 The default projection hides all response chunks until a completion event is
 durable. Stop, failure, and uncertain delivery do not reveal incomplete text.
 The same core/journal can project stored streaming chunks by selecting
@@ -32,10 +38,18 @@ in this first comparison APK.
 
 The deterministic provider needs no credentials and no network permission:
 ordinary prompts complete, `/fail` fails, and `/uncertain` loses delivery state.
+For the [FC-D1 workload](fixtures.md#short-workload), use `:short`, `:fail` and
+`:lost`. The last loses its first attempt and completes after explicit retry.
 Retry is an explicit user action with a fresh attempt ID; `/uncertain` remains a
 deliberate loss fixture on retry. `Transport` is the adapter boundary for future
 real providers. No live HTTP adapter was available at this base, and none is
 duplicated in the UI.
+
+A controller allows eight simultaneous attempts per chat. One bounded FIFO
+preserves order with 64 slots for observations and eight each for Stop, Retry
+and submissions. Producers suspend under load. The screen reports refused or
+stale actions. A pending Stop does not erase the start of the response. An
+adapter timeout with a live owner leaves delivery uncertain.
 
 ## Journal semantics
 
@@ -52,9 +66,16 @@ remain possible. On a failed write/sync the owner fails closed, attempts rollbac
 and requires reopening. A crash can leave a whole valid but unacknowledged frame;
 replay treats active requests as uncertain and never automatically resends them.
 
-Only an incomplete final frame is truncated. Invalid magic/length, CRC mismatch,
+FCM2 checksums the length-bearing header before acting on its payload length.
+Intact older FCM1 commands remain readable and new frames append after them.
+An ambiguous old length fails closed, preserving the original bytes.
+A recognized short FCM2 header or an incomplete final FCM2 payload whose
+header checks out can be truncated. Invalid magic/length, CRC mismatch,
 identity mismatch, invalid UTF-8, or invalid canonical sequence/phase is an error;
-the store does not erase that history to get a successful startup.
+the store preserves the original file. If a damaged tail follows verified
+commands, the app opens that prefix read-only. It shows earlier completed
+answers, disables submission and retries, and leaves unresolved attempts without
+a verified outcome.
 
 ## Text and lifecycle
 
@@ -65,6 +86,12 @@ draft is cleared only after durable send acknowledgement. Manual selection and a
 whole-message copy action are available. Headings, paragraphs, and fenced code
 are rendered; other Markdown stays readable verbatim. This is not a full CommonMark
 implementation, syntax highlighter, or custom text shaper.
+
+A frame index and immutable chunk positions replace the resident event bodies.
+The controller skips publication for hidden chunks and reuses unchanged rows.
+Only composed cards load completed answers, on an IO worker. Each such card
+still resolves its complete answer. Prompts, row metadata and the frame index
+remain resident. This is not a fixed memory bound for a single giant answer.
 
 Lazy rows have stable request/role keys. Dragging the list stops automatic following;
 “Latest messages” resumes it. Saving/recreating the screen retains draft and list
@@ -89,6 +116,9 @@ with `-p` if the working directory differs. The build targets are `:core:test`,
 `:app:testDebugUnitTest`, `:app:assembleDebugAndroidTest`, and `:app:verifyM3Apk`.
 `verifyM3Apk` checks the finished package/version/SDK/ABI/signer and writes a digest
 receipt. The public stable development signer is documented in [signing/](signing/).
+The debug APK and its instrumentation APK are a separate pair, with isolated
+package IDs. The API 34 emulator executes that pair through
+`:app:runM3EmulatorTests`. Keep its results separate from release measurements.
 
 ## Evidence and comparison
 

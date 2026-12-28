@@ -1,5 +1,5 @@
 metric	unit	Material3_MIRO_A1	native_Icky_C_MIRO_A1	native_Lua_MIRO_A1	evidence
-apk_bytes	bytes	1042096	NOT_AVAILABLE	NOT_AVAILABLE	Verified host package bytes; digest in exact-head artifact receipt; physical install separate
+apk_bytes	bytes	SEE_ARTIFACT	NOT_RUN	NOT_RUN	Use m3-artifact.tsv from the exact run and the corresponding native receipts
 cold_launch_to_usable_composer	ms	NOT_RUN	NOT_RUN	NOT_RUN	Same A1 instance, exact APK, repeated cold starts
 idle_rss	KiB	NOT_RUN	NOT_RUN	NOT_RUN	Actual A1 process RSS, same idle interval
 long_thread_rss	KiB	NOT_RUN	NOT_RUN	NOT_RUN	Fixtures.longThread 500 requests / 1000 rows
@@ -9,4 +9,11 @@ frame_jank	frames_or_percent	NOT_RUN	NOT_RUN	NOT_RUN	Actual A1 frames; record re
 input_ime_cursor_selection_copy	PASS_FAIL	NOT_RUN	NOT_RUN	NOT_RUN	Actual A1 keyboard/IME, Unicode corpus, selection/copy
 rotation_recreation	PASS_FAIL	NOT_RUN	NOT_RUN	NOT_RUN	Draft/cursor/list and request lifetime
 process_death_replay	ms_and_PASS_FAIL	NOT_RUN	NOT_RUN	NOT_RUN	Completed replay and active-attempt uncertainty
-host_build_time	seconds	77	NOT_AVAILABLE	NOT_AVAILABLE	Incremental host validation build after source edits, 20 tasks executed / 85 up-to-date; see build-cost.tsv; not a cold-build benchmark
+views_threads_processes	counts	NOT_RUN	NOT_RUN	NOT_RUN	One chat, Mirror and Two chats. Verify journal and view identity.
+idle_wakeups	count	NOT_RUN	NOT_RUN	NOT_RUN	Fixed interval and process scope
+thermal	degC	NOT_RUN	NOT_RUN	NOT_RUN	Sample series, sensor, duration, starting temperature and brightness
+battery	device_units	NOT_RUN	NOT_RUN	NOT_RUN	Preserve method and units for idle, active and scrolling intervals
+accessibility	PASS_FAIL	NOT_RUN	NOT_RUN	NOT_RUN	Focus, reading order, Stop, Retry, copy and selection
+send_to_completion	ms	NOT_RUN	NOT_RUN	NOT_RUN	Same attempt and prompt, Send to durable completion
+eligible_to_frame	ms	NOT_RUN	NOT_RUN	NOT_RUN	Matched visible state to first presented frame containing the answer
+input_to_frame	ms	NOT_RUN	NOT_RUN	NOT_RUN	Key event to visible edit, including a middle-of-text edit

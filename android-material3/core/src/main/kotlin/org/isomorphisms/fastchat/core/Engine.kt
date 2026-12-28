@@ -70,7 +70,9 @@ class Engine(private val store: EventStore) {
     }
     fun read(view: View): Pair<View, List<StoredEvent>> {
         if (view.conversation != state.conversation) return view to emptyList()
-        val visible = store.events.filter { it.sequence > view.cursor.sequence }
+        val history = store.events
+        val start = view.cursor.sequence.coerceIn(0, history.size.toLong()).toInt()
+        val visible = history.subList(start, history.size)
         return view.copy(cursor = visible.lastOrNull()?.let { Cursor(it.sequence) } ?: view.cursor) to visible
     }
 }

@@ -13,25 +13,26 @@
   a later fetch found their blocked design/corpus branches at
   `66d4c1d202a3f2b3764e35123b51e1e2a7cbaca1` and
   `600cf446fc3cc6a1311e7493e422df0de11252af`. The six-row byte corpus is now
-  imported and tested here. No runnable native renderer/artifact is available.
+  imported and tested here. Those revisions predate the later runnable native comparison.
   PR #4 is the shared semantic baseline, not a merge dependency.
 
-The disk-first completion/visibility/admission boundary matches the native
-contract. The current M3 store journals canonical text directly and its replay
-state retains chunks in managed memory; it does not yet implement the proposed
-native response byte-stream/reserved-capacity adapter or bounded viewport body
-reads. Capacity here is an address bound, not preallocated backing capacity.
-Record these store/core differences alongside renderer/runtime measurements;
-the initial table is not proof that any size/RSS difference comes from Compose
-alone. A shared store adapter or a controlled fixed-state renderer comparison is
-needed to isolate renderer cost after the native implementation exists.
+### Revised baseline
+
+The Kotlin journal stores canonical text and indexes its durable positions.
+The screen loads an answer only when a composed row needs it. Native uses a
+different store, viewport, text layout and scheduling model. The [short
+workload](fixtures.md#short-workload) controls provider payload and nominal
+cadence for the common cases. The original renderer question still requires
+a shared presentation input and paired measurements. Keep the [October
+criteria](../reference-code/renderers.md#required-comparison) in view.
 
 ## Evidence to collect
 
-Local core/storage/controller suites passed before publication; the workflow
-records exact-head results and exports its artifact receipt. The instrumented
-test APK compiles but has not executed. See [build-cost.tsv](build-cost.tsv) for
-host tool/dependency costs. Runtime numbers remain unmeasured.
+The build emits separate receipts for the ARMv7 release, debug app and test
+pair, and emulator execution. Inspect the executed cases and the final
+instrumentation transcript. Build costs in [build-cost.tsv](build-cost.tsv)
+describe the original build only. See [comparison.tsv](comparison.tsv) for
+physical results still needed.
 
 Host source/core tests, controller tests, APK packaging and instrumented-test
 compilation are separate stages. Instrumented tests need execution receipts;
@@ -66,6 +67,18 @@ IME/version, and Android build in the receipt.
 8. Collect actual CPU and frame/jank evidence for response updates and a fixed
    scrolling interval. Bind it to the device refresh rate and collection method.
 
+9. Run One chat, Mirror and Two chats. Keep the same two gestures and workload
+   across variants. Record how many views, histories, active requests and processes
+   were actually present. Test two local request IDs of 1 in separate histories.
+   In Mirror an update should reach both views and leave a reader on older text.
+   Verify that stopping one chat cannot affect the other. Repeat with cold and
+   already opened stores.
+10. Check accessible reading order, labels and actions, Unicode fallback and
+    code selection. Alternate the order of repeated runs at comparable initial
+    temperatures and brightness. During fixed idle and active intervals record
+    CPU, wakeups, thermal and battery observations with units and duration.
+    Use the same thread size distribution across runs, including long code blocks.
+
 No physical timings, memory, input/IME, frame, install, or launch result is inferred
 from desktop/emulator output. `comparison.tsv` keeps those rows `NOT_RUN` until
 matching receipts exist.
@@ -74,7 +87,7 @@ matching receipts exist.
 
 - Physical MIRO A1 install/launch, replacement install, IME/cursor/selection,
   rotation/process-death behavior and runtime performance measurements.
-- Instrumented screen tests have to execute on Android; host compilation is only
+- Instrumented screen tests require the matched Android pair. Host compilation is only
   a prerequisite. A host controller test demonstrates view-independent lifetime,
   and a real JVM child-process exit demonstrates host replay, not Android behavior.
 - The native Icky C/Lua alternatives must supply exact comparable artifacts and

@@ -88,7 +88,7 @@ fun ConversationContent(state: ScreenState, onSend: suspend (String) -> Boolean,
         }
         LazyColumn(state = listState, modifier = Modifier.weight(1f).fillMaxWidth().testTag("messages"),
             contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(state.messages, key = { it.key }) { message -> MessageCard(message, onCancel, onRetry) }
+            items(state.messages, key = { it.key }) { message -> MessageCard(message, onCancel, onRetry, state.error == null) }
         }
         if (!followLatest && state.messages.isNotEmpty()) TextButton(onClick = { followLatest = true }) { Text("Latest messages") }
         Row(Modifier.fillMaxWidth().padding(8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -103,7 +103,7 @@ fun ConversationContent(state: ScreenState, onSend: suspend (String) -> Boolean,
 }
 
 @Composable
-private fun MessageCard(message: Message, onCancel: (RequestId, AttemptId) -> Unit, onRetry: (RequestId, AttemptId) -> Unit) {
+private fun MessageCard(message: Message, onCancel: (RequestId, AttemptId) -> Unit, onRetry: (RequestId, AttemptId) -> Unit, writable: Boolean) {
     val clipboard = LocalClipboardManager.current
     Card(colors = CardDefaults.cardColors(containerColor = if (message.fromUser)
         MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer)) {
@@ -128,7 +128,9 @@ private fun MessageCard(message: Message, onCancel: (RequestId, AttemptId) -> Un
                 }
             }
             if (!message.fromUser) {
-                val label = when (message.phase) {
+                val unfinished = message.phase == Phase.Submitted || message.phase == Phase.Streaming ||
+                    message.phase == Phase.CancellationPending
+                val label = if (!writable && unfinished) "No verified outcome" else when (message.phase) {
                     Phase.Submitted -> "Submitted"
                     Phase.Streaming -> "Generating…"
                     Phase.CancellationPending -> "Stopping…"
@@ -139,9 +141,9 @@ private fun MessageCard(message: Message, onCancel: (RequestId, AttemptId) -> Un
                 }
                 Text(label, style = MaterialTheme.typography.labelMedium,
                     color = if (message.phase in setOf(Phase.Failed, Phase.Uncertain)) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
-                if (message.phase == Phase.Submitted || message.phase == Phase.Streaming)
+                if (writable && (message.phase == Phase.Submitted || message.phase == Phase.Streaming))
                     TextButton(onClick = { onCancel(message.request, message.attempt) }) { Text("Stop") }
-                if (message.phase == Phase.Uncertain) {
+                if (writable && message.phase == Phase.Uncertain) {
                     Text("Retry may duplicate work at the provider.", style = MaterialTheme.typography.bodySmall)
                     TextButton(onClick = { onRetry(message.request, message.attempt) }) { Text("Retry explicitly") }
                 }

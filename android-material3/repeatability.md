@@ -3,8 +3,10 @@
 Flexible Pipes owns reusable orchestration; FastChat supplies this application
 recipe. The exact-head workflow `.github/workflows/android-material3.yml` is the
 reproducible candidate runner for this branch, with separate host provisioning,
-semantic/controller tests, instrumented-test compilation, signed package validation,
-and artifact export. Runtime/physical acceptance remains a separate stage.
+semantic/controller tests, signed release validation, assembly of the debug
+app and test pair, emulator execution and artifact export. Use the recorded
+APK hashes to identify each variant. The emulator step checks the runtime
+package binding and rejects empty, interrupted or failing instrumentation. Runtime/physical acceptance remains a separate stage.
 
 The inspected Flexible Pipes `scripts/android-producer-stage` composes the
 native ICK/NDK producer gate. Its default no-DEX/native packaging operation is
@@ -19,7 +21,7 @@ A future registered `fastchat-material3-a1-comparison` operation should bind:
 - the explicit M3 comparison exception, independently from native producer rules;
 - JDK/Gradle/AGP/Kotlin/Compose/SDK pins and Gradle verification metadata;
 - stable package/version/signer and actual APK/native ABI/strip validation;
-- semantic fixture outcomes, controller boundary outcomes and test compilation;
+- semantic fixtures, controller outcomes and the debug-pair execution receipt;
 - the finished APK digest and evidence-stage receipt;
 - separate installation, launch, text/IME, and physical measurement obligations.
 

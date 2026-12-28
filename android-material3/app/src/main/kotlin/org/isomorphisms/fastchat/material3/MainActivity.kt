@@ -23,7 +23,7 @@ import org.isomorphisms.fastchat.core.*
 class ChatApplication : Application() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private fun openChat(id: Long) = ChatController(scope, {
-        FileEventStore(filesDir, ConversationId(id), TransportAuthority(id), syncDirectory = { directory ->
+        FileEventStore(filesDir, ConversationId(id), TransportAuthority(id), exposeValidPrefix = true, syncDirectory = { directory ->
             val descriptor = Os.open(directory.absolutePath, OsConstants.O_RDONLY, 0)
             try { Os.fsync(descriptor) } finally { Os.close(descriptor) }
         })

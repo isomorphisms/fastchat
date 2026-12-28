@@ -6,7 +6,7 @@ and FC-S1 at `600cf446fc3cc6a1311e7493e422df0de11252af`. Their six-row
 `qualification/comparison-corpus.tsv` is captured byte-for-byte as
 `core/src/test/resources/comparison-corpus.tsv`. Its upstream `NOT_RUN` labels
 remain historical native-lane statuses; `SharedCorpusTest` independently executes
-all six cases in this lane. Native implementations are still blocked, not tested.
+all six cases in this lane. Those original labels only describe the October capture.
 
 `Utf8Chunks` is an adapter helper with at most three pending bytes. It preserves
 code points split across transport chunks, reports invalid/truncated encoding,
@@ -36,7 +36,37 @@ save/restore, Unicode send, failed-send draft retention, incremental phase chang
 copy/code controls, and reading-position behavior. Compiling those tests does not
 prove execution or physical IME/cursor correctness.
 
-For renderer cost comparison, use the same Unicode/response bytes, 32 UTF-16-unit
-chunks without splitting surrogate pairs, 80 ms event intervals, and the same
-500-request corpus. Both lanes must publish only durably completed text initially.
-Any later FC-S1 comparison selects stored-streaming projection on both sides.
+## Short workload
+
+[FC-D1 short frames](https://github.com/isomorphisms/fastchat/blob/5b6ad7069d0b9c5de2c477e25892ed098bf87e96/policy/composition.lua#L5-L37)
+and the [native timer](https://github.com/isomorphisms/fastchat/blob/5b6ad7069d0b9c5de2c477e25892ed098bf87e96/android/native_activity.c#L495-L501)
+supply the reference. Both use a nominal 120 ms interval. Compose delays
+relative to each emission. The native timer is free-running, so initial phase
+and actual dispatch times can differ. Do not subtract one whole-app time from
+the other to estimate renderer cost.
+
+| Prompt | First attempt | Explicit retry |
+| --- | --- | --- |
+| `:short` | Completed | unavailable |
+| `:lost` | Uncertain | Completed with the same prompt and a fresh attempt |
+| `:fail` | Failed | unavailable |
+
+Each sequence starts with Start, delivers three chunks of 47, 50 and 47 UTF-8
+bytes and ends with the stated terminal event. The 144-byte body has SHA-256
+`1b82ef0de7b686476cde09a507a46a40c0aaf4f425b09eab4149d35bc52de437`.
+[WorkloadTest](app/src/test/kotlin/org/isomorphisms/fastchat/material3/WorkloadTest.kt)
+checks actual durable events at each virtual tick, their request and attempt
+IDs, hidden prefixes, the final digest and replay. It also exercises the original
+212-byte Unicode workload with six chunks at 80 ms across 0, 50 and 500
+earlier turns. The demo's `/uncertain` intentionally remains uncertain even
+on retry.
+
+## Comparison boundary
+
+At the renderer boundary start with the same completed text, identical
+viewport dimensions and scroll position, same history, font settings,
+keyboard state and visible markup. Check the message and actual pixels before
+comparing time to first frame. A single answer on a paged native screen and a
+scrollable 500-turn history are different workloads. Exclude unmatched samples.
+Capture both release traces on the same physical A1. Report ordinary use,
+including each implementation's store, parser and scheduler, separately.

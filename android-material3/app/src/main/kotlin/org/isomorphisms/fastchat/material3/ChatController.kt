@@ -189,6 +189,12 @@ class ChatController(private val scope: CoroutineScope, private val storeFactory
                     }
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
+            catch (failure: RefusedTail) {
+                val rows = CompletedProjection().messages(failure.prefix)
+                mutableState.value = ScreenState(loading = false, messages = rows,
+                    error = "Read-only history through event ${failure.prefix.cursor.sequence}. " +
+                        "Later records could not be verified. ${failure.message}")
+            }
             catch (failure: Exception) {
                 mutableState.update { it.copy(loading = false, loadingFixture = false,
                     error = "Local history unavailable: ${failure.message ?: failure.javaClass.simpleName}") }
