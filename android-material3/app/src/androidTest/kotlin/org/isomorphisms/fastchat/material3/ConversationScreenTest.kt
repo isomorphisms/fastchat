@@ -1,5 +1,9 @@
 package org.isomorphisms.fastchat.material3
 
+import android.graphics.Bitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.test.platform.app.InstrumentationRegistry
+import java.security.MessageDigest
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -113,5 +117,36 @@ class ConversationScreenTest {
             compose.onNodeWithTag("composer").assertTextContains("next")
             compose.runOnIdle { assertEquals(1, sends) }
         } finally { owner.cancel() }
+    }
+
+    /** Feed frozen FC-D1 bytes directly to Compose, bypassing scheduling, transport and journal. */
+    @Test fun presentFrozenShortReply() {
+        val instrument = InstrumentationRegistry.getInstrumentation()
+        val bytes = instrument.context.assets.open("fc-d1-short.txt").use { it.readBytes() }
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        assertEquals("1b82ef0de7b686476cde09a507a46a40c0aaf4f425b09eab4149d35bc52de437", digest)
+        val request = RequestId(1)
+        val answer = bytes.decodeToString(throwOnInvalidSequence = true)
+        val state = mutableStateOf(ScreenState(loading = false, messages = listOf(
+            Message("1:user", request, true, ":short", Phase.Streaming),
+            Message("1:assistant", request, false, "", Phase.Streaming))))
+        compose.setContent {
+            MaterialTheme { ConversationContent(state.value, { false }, { _, _ -> }, { _, _ -> }, {}) }
+        }
+        compose.onNodeWithText("Generating…").assertIsDisplayed()
+        compose.onNodeWithText("bounded windows").assertDoesNotExist()
+        compose.runOnIdle {
+            state.value = state.value.copy(messages = listOf(
+                Message("1:user", request, true, ":short", Phase.Completed),
+                Message("1:assistant", request, false, answer, Phase.Completed)))
+        }
+        compose.onNodeWithText("A local response, stored before presentation.").assertIsDisplayed()
+        compose.onNodeWithText("UTF-8: € 🙂. Markdown is plain readable text:\n**disk authority**").assertIsDisplayed()
+        compose.onNodeWithText("bounded windows").assertIsDisplayed()
+        val pixels = compose.onNodeWithTag("messages").captureToImage().asAndroidBitmap()
+        val folder = checkNotNull(instrument.targetContext.getExternalFilesDir(null))
+        folder.resolve("fc-d1-short.png").outputStream().use {
+            check(pixels.compress(Bitmap.CompressFormat.PNG, 100, it))
+        }
     }
 }

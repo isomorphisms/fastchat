@@ -20,7 +20,12 @@ class WorkloadTest {
         val owner = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
         val store = FileEventStore(directory)
         try {
-            val chat = ChatController(owner, { store })
+            val outbound = mutableListOf<ModelRequest>()
+            val provider = DeterministicTransport()
+            val recorder = object : Transport by provider {
+                override fun events(request: ModelRequest) = provider.events(request).also { outbound += request }
+            }
+            val chat = ChatController(owner, { store }, recorder)
             runCurrent()
             suspend fun checkAttempt(end: Kind, phase: Phase) {
                 val start = store.events.size
@@ -69,6 +74,11 @@ class WorkloadTest {
             checkAttempt(Kind.Completed, Phase.Completed)
             send(":fail")
             checkAttempt(Kind.Failed, Phase.Failed)
+            assertEquals(listOf(":short" to false, ":lost" to false, ":lost" to true, ":fail" to false),
+                outbound.map { it.prompt to it.retrying })
+            assertEquals(outbound[1].copy(attempt = next.attempt, retrying = true), outbound[2])
+            assertEquals(listOf(1L, 2L, 2L, 3L), outbound.map { it.request.value })
+            assertEquals(listOf(1L, 2L, 3L, 4L), outbound.map { it.attempt.value })
             owner.cancel()
             runCurrent()
             FileEventStore(directory).use {

@@ -59,9 +59,28 @@ checks actual durable events at each virtual tick, their request and attempt
 IDs, hidden prefixes, the final digest and replay. It also exercises the original
 212-byte Unicode workload with six chunks at 80 ms across 0, 50 and 500
 earlier turns. The demo's `/uncertain` intentionally remains uncertain even
-on retry.
+on retry. Check the outbound request as well as the resulting body. A retry of
+`:lost` and a new `:short` yield identical text and timing.
+
+## Android restart check
+
+The emulator runs the complete instrumentation suite, then starts a second
+instrumentation process on the same installation. AndroidReplayTest uses the
+production screen, controller and journal with a test provider held after one
+chunk. Stop must cancel the first request. The second stays active until the
+process ends. The next process checks the saved partial body before recovery,
+then checks uncertainty, no automatic resend, and one explicit fresh attempt.
+The fixture uses a separate private journal. The normal launcher test exercises
+the actual default app journals and deterministic provider.
 
 ## Comparison boundary
+
+[Frozen answer](app/src/androidTest/assets/fc-d1-short.txt) is the 144-byte
+UTF-8 input, including its final newline. `presentFrozenShortReply` verifies
+its digest, presents one `:short` exchange directly to Compose, checks all three
+visible blocks and records the list viewport in `fc-d1-short.png`. It skips
+provider, storage and acquisition. An Android emulator image is a visual check,
+not a measurement of A1 performance.
 
 At the renderer boundary start with the same completed text, identical
 viewport dimensions and scroll position, same history, font settings,

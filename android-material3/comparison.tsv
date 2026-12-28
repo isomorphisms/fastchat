@@ -3,7 +3,7 @@ apk_bytes	bytes	SEE_ARTIFACT	NOT_RUN	NOT_RUN	Use m3-artifact.tsv from the exact 
 cold_launch_to_usable_composer	ms	NOT_RUN	NOT_RUN	NOT_RUN	Same A1 instance, exact APK, repeated cold starts
 idle_rss	KiB	NOT_RUN	NOT_RUN	NOT_RUN	Actual A1 process RSS, same idle interval
 long_thread_rss	KiB	NOT_RUN	NOT_RUN	NOT_RUN	Fixtures.longThread 500 requests / 1000 rows
-response_updates_cpu	CPU_ms	NOT_RUN	NOT_RUN	NOT_RUN	Fixtures.response, disk-first projection
+response_updates_cpu	CPU_ms	NOT_RUN	NOT_RUN	NOT_RUN	:short, :lost, explicit retry, :fail (144-byte FC-D1 frames, 120 ms nominal)
 scrolling_cpu	CPU_ms	NOT_RUN	NOT_RUN	NOT_RUN	Same long thread, same gesture duration
 frame_jank	frames_or_percent	NOT_RUN	NOT_RUN	NOT_RUN	Actual A1 frames; record refresh rate and collection method
 input_ime_cursor_selection_copy	PASS_FAIL	NOT_RUN	NOT_RUN	NOT_RUN	Actual A1 keyboard/IME, Unicode corpus, selection/copy

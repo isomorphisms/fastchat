@@ -50,7 +50,9 @@ IME/version, and Android build in the receipt.
    individual timings, and median rather than one best run.
 3. Measure idle RSS and RSS after the 500-request long-thread fixture. Use actual
    A1 process memory; distinguish RSS from Android PSS if collecting both.
-4. Send ordinary Unicode prompts, `/fail`, and `/uncertain`; stop an active request.
+4. Compare `:short`, `:lost`, explicit retry, and `:fail` in that order. Keep
+   the 212-byte Unicode demo, `/fail`, `/uncertain` and a separate Stop test
+   out of the paired 144-byte workload.
    Verify no incomplete response text appears in disk-first mode, no automatic
    resend follows uncertainty, and explicit retry uses a new attempt.
 5. Type combining accents, CJK input, Arabic/RTL, emoji with modifiers/ZWJ and the
@@ -89,7 +91,8 @@ matching receipts exist.
   rotation/process-death behavior and runtime performance measurements.
 - Instrumented screen tests require the matched Android pair. Host compilation is only
   a prerequisite. A host controller test demonstrates view-independent lifetime,
-  and a real JVM child-process exit demonstrates host replay, not Android behavior.
+  and a real JVM child-process exit demonstrates host replay. Android replay
+  has separate before/after transcripts and a process ID check.
 - The native Icky C/Lua alternatives must supply exact comparable artifacts and
   run this same corpus before any renderer winner is claimed.
 - Live transports remain adapters behind `Transport`; this deterministic baseline

@@ -1,0 +1,7 @@
+A local response, stored before presentation.
+
+UTF-8: € 🙂. Markdown is plain readable text:
+**disk authority**
+```text
+bounded windows
+```

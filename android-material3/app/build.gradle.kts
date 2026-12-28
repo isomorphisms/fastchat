@@ -185,17 +185,40 @@ tasks.register("runM3EmulatorTests") {
         val component = "$m3Id.debug.test/$m3Runner"
         val runners = adb("shell", "pm", "list", "instrumentation")
         check(runners.contains("instrumentation:$component (target=$m3Id.debug)")) { runners }
-        val output = adb("shell", "am", "instrument", "-w", "-r", component)
-        receipt.resolveSibling("m3-instrumentation.txt").writeText(output)
-        println(output)
-        // Android's shell can exit zero on test failure, a runner crash, or an empty suite.
-        val count = Regex("""(?m)^OK \(([1-9]\d*) tests?\)\s*$""").find(output)?.groupValues?.get(1)?.toInt()
-        val codes = Regex("""(?m)^INSTRUMENTATION_STATUS_CODE: (-?\d+)""").findAll(output)
-            .map { it.groupValues[1].toInt() }.toList()
-        check(count != null && codes.count { it == 0 } == count && codes.all { it == 1 || it == 0 } &&
-            output.endsWith("INSTRUMENTATION_CODE: -1")) { "No complete passing instrumentation run" }
+        fun exercise(phase: String, expected: Set<String>, vararg options: String): Int {
+            val output = adb("shell", "am", "instrument", "-w", "-r", "-e", "restart", phase, *options, component)
+            receipt.resolveSibling("m3-instrumentation-$phase.txt").writeText(output)
+            println(output)
+            // Android's shell can exit zero on test failure, a runner crash, or an empty suite.
+            val count = Regex("""(?m)^OK \(([1-9]\d*) tests?\)\s*$""").find(output)?.groupValues?.get(1)?.toInt()
+            val codes = Regex("""(?m)^INSTRUMENTATION_STATUS_CODE: (-?\d+)""").findAll(output)
+                .map { it.groupValues[1].toInt() }.toList()
+            check(count != null && codes.count { it == 0 } == count && codes.all { it == 1 || it == 0 } &&
+                output.endsWith("INSTRUMENTATION_CODE: -1")) { "No complete passing instrumentation run" }
+            val methods = output.lineSequence().filter { it.startsWith("INSTRUMENTATION_STATUS: test=") }
+                .map { it.substringAfter("test=").trim() }.toSet()
+            check(methods.containsAll(expected)) { "Missing $phase cases: ${expected - methods}" }
+            return count
+        }
+        val first = exercise("before", setOf(
+            "presentFrozenShortReply",
+            "stopAndRestart",
+            "manualRetrySurvivesRecreationAndTwoViewsShareOnlyTheirConversation",
+            "unicodeInputSurvivesStateRestorationAndSendsExactText",
+            "failedDurableSendKeepsDraft",
+            "completedOnlyStateUpdatesAndUncertainRetryRemainVisible",
+            "longThreadKeepsOlderReadingPositionDuringUpdates",
+            "recreationWhileWaitingForAdmissionDoesNotResubmitOrClearANewerDraft",
+        ))
+        val screenshot = receipt.resolveSibling("fc-d1-short.png")
+        adb("pull", "/sdcard/Android/data/$m3Id.debug/files/fc-d1-short.png", screenshot.path)
+        check(screenshot.length() > 0)
+        // Start a new process with the same app-private files. Keep the debug installation intact.
+        adb("shell", "am", "force-stop", "$m3Id.debug")
+        val recovered = exercise("after", setOf("stopAndRestart"), "-e", "class", "$m3Id.AndroidReplayTest")
+        val count = first + recovered
         receipt.resolveSibling("m3-emulator.tsv").writeText(receipt.readText() +
             "emulator_api\t$sdk\nemulator_abi\t$abi\nemulator_fingerprint\t$fingerprint\n" +
-            "passed_tests\t$count\nemulator_instrumentation\tPASS\nphysical_miro_a1\tNOT_RUN\n")
+            "initial_cases\t$first\nrecovery_cases\t$recovered\npassed_tests\t$count\nemulator_instrumentation\tPASS\nphysical_miro_a1\tNOT_RUN\n")
     }
 }
