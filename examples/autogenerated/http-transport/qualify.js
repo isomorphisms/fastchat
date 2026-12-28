@@ -21,13 +21,13 @@ function capture(command,args,env) {
   }));
   return result;
 }
-async function withCertificate(output,callback) {
+async function withCertificate(output,callback,san='DNS:localhost,IP:127.0.0.1') {
   fs.mkdirSync(output,{recursive:true});
   const temp = fs.mkdtempSync(path.join(os.tmpdir(),'fastchat-fixture-'));
   try {
     const key = path.join(temp,'server.key'), cert = path.join(temp,'server.crt');
     const made = spawnSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-keyout',key,
-      '-out',cert,'-days','2','-subj','/CN=localhost','-addext','subjectAltName=DNS:localhost,IP:127.0.0.1']);
+      '-out',cert,'-days','2','-subj','/CN=localhost','-addext','subjectAltName='+san]);
     assert.equal(made.status,0,String(made.stderr));
     fs.copyFileSync(cert,path.join(output,process.env.FC_TYPED_ONLY === '1'?'core-cert.pem':'fixture-cert.pem'));
     return await callback({cert,key});

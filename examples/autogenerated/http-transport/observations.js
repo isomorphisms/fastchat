@@ -97,7 +97,7 @@ function checkProbe(name, protocol, text) {
   assert.ok(rows.every(r => ['event','timing','metrics','cancel_latency_ms'].includes(r[0])), 'unknown output');
   assert.equal(totals.length, 1, 'one summary');
   const m = fields(totals[0].slice(1),
-    'connections pauses peak_queue http wall_ms peak_rss_kib active_rss_kib idle_rss_kib cpu_us steps post_event_steps post_event_us pace_us log_us active_socket_fds idle_socket_fds');
+    'connections pauses peak_queue http wall_ms ru_maxrss_kib active_rss_kib idle_rss_kib cpu_us steps post_event_steps post_event_us pace_us log_us initial_socket_fds active_socket_fds idle_socket_fds');
   assert.equal(m.http, version, 'negotiated protocol');
   assert.ok(m.peak_queue > 0 && m.peak_queue <= 65536, 'bounded application buffering');
   assert.equal(m.connections, mode === 'retry' ? 2 : 1, 'connection count');

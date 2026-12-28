@@ -109,4 +109,5 @@ async function main() {
     physical_a1:'NOT_RUN'
   },null,2)+'\n');
 }
-main().catch(error=>{console.error(error); process.exitCode=1;});
+module.exports = {grade,serve};
+if (require.main === module) main().catch(error=>{console.error(error); process.exitCode=1;});

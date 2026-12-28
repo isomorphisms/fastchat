@@ -94,7 +94,8 @@ static int print_timing(fc_transport *t, const fc_event *event, int64_t origin) 
   return 0;
 }
 
-static int run_case(fc_transport *t, const char *first, const char *second, const char *mode) {
+static int run_case(fc_transport *t, const char *first, const char *second, const char *mode,
+                    int initial_sockets) {
   int poll_control = !strcmp(mode, "slow-poll");
   int slow = poll_control || !strcmp(mode, "slow");
   int paced = slow || !strcmp(mode, "paced");
@@ -158,22 +159,22 @@ static int run_case(fc_transport *t, const char *first, const char *second, cons
   if (fflush(stdout) || ferror(stdout)) return 3;
   int64_t elapsed_us = fc_clock_us() - origin;
   fc_metrics metrics; fc_measure(t, &metrics);
+  long idle_rss = finished == width ? resident_kib() : -1;
+  int idle_sockets = finished == width ? socket_fds() : -1;
   struct rusage usage;
   if (getrusage(RUSAGE_SELF, &usage)) return 3;
   int64_t cpu_us = ((int64_t)usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) * 1000000 +
                    usage.ru_utime.tv_usec + usage.ru_stime.tv_usec;
-  long idle_rss = finished == width ? resident_kib() : -1;
-  int idle_sockets = finished == width ? socket_fds() : -1;
   printf("metrics\tconnections=%llu\tpauses=%llu\tpeak_queue=%llu\thttp=%ld"
-         "\twall_ms=%.3f\tpeak_rss_kib=%ld\tactive_rss_kib=%ld\tidle_rss_kib=%ld"
+         "\twall_ms=%.3f\tru_maxrss_kib=%ld\tactive_rss_kib=%ld\tidle_rss_kib=%ld"
          "\tcpu_us=%lld\tsteps=%lld\tpost_event_steps=%lld\tpost_event_us=%lld"
-         "\tpace_us=%lld\tlog_us=%lld\tactive_socket_fds=%d\tidle_socket_fds=%d\n",
+         "\tpace_us=%lld\tlog_us=%lld\tinitial_socket_fds=%d\tactive_socket_fds=%d\tidle_socket_fds=%d\n",
          (unsigned long long)metrics.new_connections, (unsigned long long)metrics.pauses,
          (unsigned long long)metrics.peak_queued_bytes, metrics.negotiated_http,
          elapsed_us ÷ 1000.0, usage.ru_maxrss, active_rss, idle_rss,
          (long long)cpu_us, (long long)steps, (long long)post_event_steps,
          (long long)post_event_us, (long long)pace_us, (long long)log_us,
-         active_sockets, idle_sockets);
+         initial_sockets, active_sockets, idle_sockets);
   if (fflush(stdout) || ferror(stdout)) return 3;
   return finished == width && !bad_terminal ? 0 : 4;
 }
@@ -186,7 +187,8 @@ static int trial(char **argv, char *protocol, char *path, char *mode) {
   pid_t child = fork();
   if (child < 0) { perror("fork"); return 125; }
   if (!child) {
-    execv("/proc/self/exe", args);
+    /* A native bridge can make /proc/self/exe refer to the translator. */
+    execv(argv[0][0] == '/' ? argv[0] : "/proc/self/exe", args);
     perror("execv probe");
     _exit(126);
   }
@@ -233,6 +235,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "usage: probe origin ca paired | probe origin ca protocol path1 path2 mode\n");
     return 2;
   }
+  int initial_sockets = socket_fds();
   if (curl_global_init(CURL_GLOBAL_DEFAULT)) return 2;
   fc_transport *t = fc_open(argv[1], argv[2], atoi(argv[3]));
   if (!t) {
@@ -240,7 +243,7 @@ int main(int argc, char **argv) {
     curl_global_cleanup();
     return 2;
   }
-  int status = run_case(t, argv[4], argv[5], argv[6]);
+  int status = run_case(t, argv[4], argv[5], argv[6], initial_sockets);
   fc_close(t);
   curl_global_cleanup();
   return status;
