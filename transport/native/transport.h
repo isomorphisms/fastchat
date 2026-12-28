@@ -17,8 +17,20 @@ typedef struct {
 typedef struct {
   uint64_t new_connections, pauses, peak_queued_bytes;
   long negotiated_http;
+  /* Retained for ABI compatibility. No session-wide time for a multiplex. */
   int64_t handshake_us, first_byte_us;
 } fc_metrics;
+
+/* Local diagnostics only. A connection number is scoped to its engine.
+ * All timestamps use CLOCK_MONOTONIC. handshake_us is a duration from curl's
+ * transfer start through application connect, only on a new connection.
+ * A missing timestamp, connection or duration is -1. */
+typedef struct {
+  uint64_t request, attempt, engine;
+  int64_t submit_us, header_us, start_us, text_us, cancel_us, terminal_us;
+  int64_t connection, handshake_us, transfer_start_us;
+  long new_connections, http;
+} fc_attempt_timing;
 
 /* One authority/origin per engine. HTTPS, certificate verification mandatory.
  * All calls on its single owner thread; no implicit provider retry. */
@@ -31,4 +43,12 @@ int fc_step(fc_transport *, int maximum_wait_ms);
 /* 1 event, 0 none. Call regularly to release receive credit. */
 int fc_next(fc_transport *, fc_event *);
 void fc_measure(fc_transport *, fc_metrics *);
+int64_t fc_clock_us(void);
+/* Read immediately after a terminal event. No unbounded history is retained. */
+int fc_terminal_timing(fc_transport *, const fc_event *, fc_attempt_timing *);
+int fc_active_responses(fc_transport *);
+/* Probe controls. Hold one reader while continuing to service the peer.
+ * The polling control deliberately restores the former post-perform wait. */
+int fc_hold_reader(fc_transport *, uint64_t request, uint64_t attempt, int64_t until_us);
+int fc_step_poll_control(fc_transport *, int maximum_wait_ms);
 #endif

@@ -1,94 +1,104 @@
 'use strict';
-// Foreign protocol harness; does not replace the Idriç conversation core.
-const {spawn, spawnSync} = require('node:child_process');
+// Foreign fixture supervisor. Each case has its own server and complete receipts.
+const {spawn,spawnSync} = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
 const assert = require('node:assert/strict');
-const [binary, protocol, directory, python, coreBinary] = process.argv.slice(2);
-fs.mkdirSync(directory, {recursive: true});
-const cert = path.join(directory, 'fixture-cert.pem'), key = path.join(directory, 'fixture-key.pem');
-const certificate = spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes',
-  '-keyout', key, '-out', cert, '-days', '2', '-subj', '/CN=localhost',
-  '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1']);
-assert.equal(certificate.status, 0, certificate.stderr.toString());
-const port = process.env.FC_FIXTURE_PORT || (protocol === '2' ? '9442' : '9443');
-const script = path.join(__dirname, protocol === '2' ? 'fixture-h2.js' : 'fixture-h3.py');
-const fixture = spawn(protocol === '2' ? process.execPath : python, [script, cert, key, port]);
-let serverLog = '';
-fixture.stdout.on('data', bytes => { serverLog += bytes; });
-fixture.stderr.on('data', bytes => { serverLog += bytes; });
-const run = async (name, first, second, mode) => {
-  const child = spawn(binary, [`https://localhost:${port}`, cert, protocol, first, second, mode]);
-  let output = '', errors = '';
-  child.stdout.on('data', bytes => { output += bytes; });
-  child.stderr.on('data', bytes => { errors += bytes; });
-  const status = await new Promise(resolve => child.on('close', resolve));
-  fs.writeFileSync(path.join(directory, `${name}.tsv`), output);
-  assert.equal(status, 0, `${name}: ${errors}\n${output}`);
-  const events = output.split('\n').filter(line => line.startsWith('event\t')).map(line => {
-    const columns = line.split('\t');
-    return {request: Number(columns[1]), attempt: Number(columns[2]), kind: Number(columns[3]), text: columns[4]};
-  });
-  const metricLine = output.split('\n').find(line => line.startsWith('metrics\t'));
-  const metrics = Object.fromEntries(metricLine.split('\t').slice(1).map(field => field.split('=')));
-  assert.equal(Number(metrics.http), protocol === '2' ? 3 : 30, 'negotiated protocol');
-  assert.ok(Number(metrics.peak_queue) <= 65536, 'bounded application buffering');
-  if (mode !== 'retry' && first !== '/close') assert.equal(Number(metrics.connections), 1, 'one shared connection');
-  const terminal = request => events.filter(event => event.request === request && event.kind >= 3);
-  if (mode === 'cancel') { assert.equal(terminal(1)[0].kind, 4); assert.equal(terminal(2)[0].kind, 3); }
-  else if (mode === 'retry') {
-    assert.deepEqual(terminal(1).map(event => [event.attempt, event.kind]), [[1, 6], [3, 3]]);
-    assert.deepEqual(terminal(2).map(event => [event.attempt, event.kind]), [[2, 6], [4, 3]]);
-    assert.equal(Number(metrics.connections), 2, 'one reconnection after loss');
-  } else if (first === '/reset' || first === '/incomplete') {
-    assert.equal(terminal(1)[0].kind, 6); assert.equal(terminal(2)[0].kind, 3);
-  } else {
-    assert.equal(terminal(1)[0].kind, 3); assert.equal(terminal(2)[0].kind, 3);
-    assert.equal(events.filter(event => event.request === 2 && event.kind === 2).length, 3);
-  }
-  if (mode === 'slow') {
-    assert.ok(Number(metrics.pauses) > 0, 'receive pause exercised');
-    assert.equal(events.filter(event => event.request === 1 && event.kind === 2).length, 400);
-    assert.ok(events.findIndex(event => event.request === 2 && event.kind === 3) <
-              events.findIndex(event => event.request === 1 && event.kind === 3), 'slow request does not kill peer');
-  }
-  console.log(`PASS ${name}`);
-};
-(async () => {
+const {createHash} = require('node:crypto');
+const {setTimeout:sleep} = require('node:timers/promises');
+const {cases,checkWire,checkProbe} = require('./observations.js');
+
+function capture(command,args,env) {
+  const child = spawn(command,args,{env});
+  const result = {child,out:'',err:'',closed:false};
+  child.stdout.on('data', b => { result.out += b; });
+  child.stderr.on('data', b => { result.err += b; });
+  child.on('error', e => { result.err += String(e); });
+  result.done = new Promise(resolve => child.once('close',(code,signal) => {
+    result.closed = true;
+    resolve({code,signal});
+  }));
+  return result;
+}
+async function withCertificate(output,callback) {
+  fs.mkdirSync(output,{recursive:true});
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(),'fastchat-fixture-'));
   try {
-    const deadline = Date.now() + 10000;
-    while (!serverLog.includes('ready\t')) {
-      assert.ok(Date.now() < deadline, `fixture did not start: ${serverLog}`);
-      await new Promise(resolve => setTimeout(resolve, 10));
+    const key = path.join(temp,'server.key'), cert = path.join(temp,'server.crt');
+    const made = spawnSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-keyout',key,
+      '-out',cert,'-days','2','-subj','/CN=localhost','-addext','subjectAltName=DNS:localhost,IP:127.0.0.1']);
+    assert.equal(made.status,0,String(made.stderr));
+    fs.copyFileSync(cert,path.join(output,'fixture-cert.pem'));
+    return await callback({cert,key});
+  } finally { fs.rmSync(temp,{force:true,recursive:true}); }
+}
+function digest(binary) {
+  return createHash('sha256').update(fs.readFileSync(binary)).digest('hex');
+}
+async function runCase({binary,protocol,directory,python,certificate,coreBinary,dropEvery},name) {
+  assert.ok(['2','3'].includes(protocol));
+  const port = process.env.FC_FIXTURE_PORT || (protocol === '2' ? '9442' : '9443');
+  const {cert,key} = certificate;
+  fs.mkdirSync(directory,{recursive:true});
+  const base = path.join(directory,name);
+  const script = path.join(__dirname, protocol === '2' ? 'fixture-h2.js' : 'fixture-h3.py');
+  const server = capture(protocol === '2' ? process.execPath : python,[script,cert,key,port],
+    {...process.env,FC_FIXTURE_BIND:'127.0.0.1',FC_FIXTURE_DROP_EVERY:dropEvery || '0'});
+  let client, serverStatus, clientStatus;
+  try {
+    const deadline = Date.now()+15000;
+    while (!server.out.includes('ready\t')) {
+      assert.ok(!server.closed && Date.now()<deadline, 'fixture startup '+server.err);
+      await sleep(10);
     }
-    await run('multiplex', '/stream', '/stream', 'normal');
-    await run('cancel', '/stream', '/stream', 'cancel');
-    await run('reset', '/reset', '/stream', 'normal');
-    await run('loss-retry', '/close', '/stream', 'retry');
-    await run('incomplete', '/incomplete', '/stream', 'normal');
-    await run('slow-consumer', '/large', '/stream', 'slow');
-    const requests = serverLog.split('\n').filter(line => line.startsWith('request\t'));
-    assert.equal(requests.length, 14, 'no hidden resubmission of POST');
-    // First requests must be distinct wire streams on the same connection.
-    const first = requests[0].split('\t'), second = requests[1].split('\t');
-    assert.equal(first[1], second[1]); assert.notEqual(first[2], second[2]);
-    if (coreBinary) {
-      const core = spawn(coreBinary, [`https://localhost:${port}`, cert, protocol]);
-      let output = '', errors = '';
-      core.stdout.on('data', bytes => { output += bytes; });
-      core.stderr.on('data', bytes => { errors += bytes; });
-      const status = await new Promise(resolve => core.on('close', resolve));
-      fs.writeFileSync(path.join(directory, 'core.txt'), output + errors);
-      assert.equal(status, 0, 'typed core process');
-      assert.ok(output.includes('PASS FastChat core with real HTTP transport'), output + errors);
-      assert.ok(!output.includes('FAIL'), output + errors);
-      console.log('PASS live typed core, fresh retry and stale-attempt rejection');
+    const args = ['https://127.0.0.1:'+port,cert,protocol];
+    client = name === 'core' ? capture(coreBinary,args) : capture(binary,args.concat(cases[name]));
+    const timer = setTimeout(()=>client.child.kill('SIGKILL'),60000);
+    try { clientStatus = await client.done; } finally { clearTimeout(timer); }
+  } finally {
+    if (!server.closed) server.child.kill('SIGTERM');
+    serverStatus = await server.done;
+    fs.writeFileSync(base+'.server.tsv',server.out);
+    fs.writeFileSync(base+'.stderr',server.err+(client?.err || ''));
+    fs.writeFileSync(base+(name === 'core' ? '.txt' : '.tsv'),client?.out || '');
+  }
+  assert.ok(serverStatus.signal === 'SIGTERM' || serverStatus.code === 0, name+' server: '+server.err);
+  assert.equal(clientStatus.code,0,name+' client: '+client.err+' '+client.out.slice(-1200));
+  checkWire(name,protocol,server.out);
+  if (name === 'core') {
+    assert.ok(client.out.split('\n').includes('PASS FastChat core with real HTTP transport'));
+    assert.doesNotMatch(client.out+client.err,/FAIL|Error:/);
+  } else {
+    const checked = checkProbe(name,protocol,client.out);
+    fs.writeFileSync(base+'.json',JSON.stringify(checked,null,2)+'\n');
+    return checked;
+  }
+}
+async function qualify() {
+  const [binary,protocol,directory,python,coreBinary] = process.argv.slice(2);
+  const dropEvery = process.env.FC_FIXTURE_DROP_EVERY;
+  const pathLoss = process.env.FC_TEST_PATH_LOSS === '1';
+  const impaired = dropEvery || pathLoss;
+  assert.ok(!impaired || protocol === '3');
+  const onlyCore = process.env.FC_TYPED_ONLY === '1';
+  if (onlyCore) assert.ok(coreBinary && !impaired, 'missing typed test');
+  const names = impaired || onlyCore ? [] : Object.keys(cases).filter(n=>n!=='path-loss-retry');
+  if (dropEvery) names.push('multiplex','cancel','reset','loss-retry','incomplete','slow-consumer');
+  if (pathLoss) names.push('path-loss-retry');
+  if (coreBinary) names.push('core');
+  await withCertificate(directory,async certificate=>{
+    const receipts = [];
+    for (const name of names) {
+      await runCase({binary,protocol,directory,python,certificate,coreBinary,dropEvery},name);
+      receipts.push(fs.readFileSync(path.join(directory,name+'.server.tsv'),'utf8'));
+      console.log('PASS H'+protocol+' '+name);
     }
-    if (protocol === '3' && process.env.FC_TEST_PATH_LOSS === '1') {
-      await run('path-loss-retry', '/blackhole', '/stream', 'retry');
-      assert.ok(serverLog.includes('blackhole\t'), 'path loss actually injected');
-    }
-    if (process.env.FC_FIXTURE_DROP_EVERY) assert.ok(serverLog.includes('drop\t'), 'packet loss actually injected');
-    fs.writeFileSync(path.join(directory, 'fixture.tsv'), serverLog);
-  } finally { fixture.kill('SIGTERM'); fs.writeFileSync(path.join(directory, 'fixture.tsv'), serverLog); }
-})().catch(error => { console.error(error); process.exitCode = 1; });
+    if (dropEvery) assert.ok(receipts.some(s=>/^drop\t/m.test(s)),'packet loss actually injected');
+    fs.writeFileSync(path.join(directory,onlyCore?'typed.json':'verified.json'),JSON.stringify({
+      protocol,probe:digest(binary),names,dropEvery:dropEvery||0,pathLoss,typed:Boolean(coreBinary)
+    },null,2)+'\n');
+  });
+}
+module.exports = {withCertificate,runCase,digest};
+if (require.main === module) qualify().catch(error=>{console.error(error); process.exitCode=1;});

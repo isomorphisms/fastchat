@@ -5,95 +5,172 @@ import FastChatCore
 import HttpTransport
 import System
 
--- Fuel bounds host fixture execution. Completion is an admitted core event,
--- never inferred from a socket/connection/stream identity.
-receive_events : Number → transport_session → chat_core → IO chat_core
-receive_events Z session core = pure core
-receive_events (S remaining) session core = do
-  observed ← observe_transport session
-  let updated = case observed of
-        Nothing ⇒ core
-        Just event ⇒ handle_model_event event core
-  if request_is_completed (request 1) updated && request_is_completed (request 2) updated
-    then pure updated
-    else receive_events remaining session updated
+-- The two requests can interleave arbitrarily. Compare each attempt's
+-- canonical text in order, including the partial answer on the failed one.
+chunks_for : request_id → attempt_id → List stored_event → List Text
+chunks_for _ _ [] = []
+chunks_for key current_attempt (stored _ (model_chunk received via_attempt text) :: rest) =
+  if same_request received key && same_attempt via_attempt current_attempt
+    then text :: chunks_for key current_attempt rest
+    else chunks_for key current_attempt rest
+chunks_for key current_attempt (_ :: rest) = chunks_for key current_attempt rest
 
-retry_admission_test : Bool
-retry_admission_test =
-  case submit_request "uncertain" (empty_core (authority 1) (conversation 1)) of
-    submitted_request submitted request_key old_attempt outbound ⇒
-      let uncertain = run_transport_events (simulate_loss_after_chunk outbound) submitted in
-      case retry_request request_key uncertain of
-        retry_rejected _ _ ⇒ False
-        retry_started retried new_attempt fresh ⇒
-          let before_stale = log_size retried
-              after_stale = handle_model_event (chunk_for outbound "stale") retried
-              finished = run_transport_events (simulate_success fresh) after_stale
-          in not (same_attempt old_attempt new_attempt) &&
-             request_is_uncertain request_key uncertain &&
-             log_size after_stale ≟ before_stale &&
-             diagnostic_count after_stale ≟ S (diagnostic_count retried) &&
-             request_is_completed request_key finished
+answer_is : model_request → List Text → chat_core → Bool
+answer_is (send_to _ _ key current_attempt _) expected core =
+  case read_log (after_sequence 0) (core_log core) of
+    read_events _ events ⇒ chunks_for key current_attempt events ≟ expected
 
-receive_request : Number → transport_session → request_id → Bool → chat_core → IO chat_core
-receive_request Z session request_key completed core = pure core
-receive_request (S remaining) session request_key completed core = do
+-- A failed session must be closed. A deadline or engine error does not
+-- satisfy the fixture's requirement for an actual peer interruption.
+choice reception one_of
+  reached_target chat_core
+  failed_session chat_core
+  exhausted
+
+receive_until : Number → transport_session → List model_request →
+                (chat_core → Bool) → chat_core → IO reception
+receive_until Z _ _ _ _ = pure exhausted
+receive_until (S remaining) session pending target core = do
   observed ← observe_transport session
-  let updated = case observed of
-        Nothing ⇒ core
-        Just event ⇒ handle_model_event event core
-  if (if completed then request_is_completed request_key updated else request_is_uncertain request_key updated)
-    then pure updated
-    else receive_request remaining session request_key completed updated
+  case observed of
+    engine_failed ⇒ pure (failed_session (lose_pending pending core))
+    transport_idle ⇒ receive_until remaining session pending target core
+    transport_event event ⇒
+      let updated = handle_model_event event core in
+      if target updated
+        then pure (reached_target updated)
+        else receive_until remaining session pending target updated
+
+engine_failure_test : IO Bool
+engine_failure_test = do
+  idle ← poll_after_step 0 (pure transport_idle)
+  failed ← poll_after_step (-1) (pure transport_idle)
+  case (idle, failed) of
+    (transport_idle, engine_failed) ⇒
+      case submit_request "first" (empty_core (authority 1) (conversation 1)) of
+        submitted_request one peer_key _ peer ⇒
+          case submit_request "second" one of
+            submitted_request both active_key _ active ⇒
+              let ready = run_transport_events (simulate_success peer) both
+                  partial_answer = run_transport_events [started_for active, chunk_for active "partial"] ready
+                  uncertain = lose_pending [peer, active] partial_answer
+                  repeated = lose_pending [peer, active] uncertain
+              in pure (request_is_completed peer_key repeated &&
+                       request_is_uncertain active_key repeated &&
+                       log_size repeated ≟ S (log_size partial_answer) &&
+                       diagnostic_count repeated ≟ 0 &&
+                       answer_is active ["partial"] repeated)
+    _ ⇒ pure False
+
+-- After a user command there must be exactly two new events: the decision,
+-- followed by the resulting submission. An equal log size alone is insufficient.
+retry_in_order : request_id → attempt_id → chat_core → chat_core → Bool
+retry_in_order key fresh before after =
+  let cursor = log_size before in
+  case read_log (after_sequence cursor) (core_log after) of
+    read_events _
+      [ stored decision_position (retry_requested decision_key)
+      , stored submission_position (transport_attempt_submitted outbound_key outbound_attempt)
+      ] ⇒ decision_position ≟ S cursor &&
+           submission_position ≟ S (S cursor) &&
+           same_request key decision_key &&
+           same_request key outbound_key &&
+           same_attempt fresh outbound_attempt
+    _ ⇒ False
+
+finish_retry : transport_session → model_request → chat_core → IO Bool
+finish_retry session fresh@(send_to _ _ key fresh_attempt _) retried = do
+  sent ← submit_to_transport session fresh "/stream"
+  if not sent then pure False else do
+    result ← receive_until 2000 session [fresh] (request_is_completed key) retried
+    case result of
+      reached_target completed ⇒
+        pure (request_attempt_is key fresh_attempt completed &&
+              answer_is fresh ["live loss:4:0", "live loss:4:1", "live loss:4:2"] completed &&
+              diagnostic_count completed ≟ 1 &&
+              log_size completed ≟ log_size retried + 5)
+      _ ⇒ pure False
+
+explicit_retry : transport_session → model_request → chat_core → IO Bool
+explicit_retry session old@(send_to _ _ key old_attempt _) uncertain =
+  case apply_user_command (retry key) uncertain of
+    core_effects retried [start_model fresh@(send_to _ _ fresh_key fresh_attempt _)] ⇒ do
+      let observed = handle_model_event (chunk_for old "late old-attempt data") retried
+      if same_request key fresh_key &&
+         not (same_attempt old_attempt fresh_attempt) &&
+         retry_in_order key fresh_attempt uncertain retried &&
+         log_size observed ≟ log_size retried &&
+         diagnostic_count observed ≟ 1
+        then finish_retry session fresh observed
+        else pure False
+    _ ⇒ pure False
 
 live_retry_test : transport_session → chat_core → IO Bool
 live_retry_test session core =
-  case submit_request "live loss" core of
-    submitted_request submitted request_key old_attempt old_outbound ⇒ do
-      sent ← submit_to_transport session old_outbound "/close" "{\"prompt\":\"fixture\"}"
-      uncertain ← receive_request 2000 session request_key False submitted
-      case retry_request request_key uncertain of
-        retry_rejected _ _ ⇒ pure False
-        retry_started retried new_attempt fresh ⇒ do
-          let observed = handle_model_event (chunk_for old_outbound "late old-attempt data") retried
-          retried_sent ← submit_to_transport session fresh "/stream" "{\"prompt\":\"fixture\"}"
-          completed ← receive_request 2000 session request_key True observed
-          pure (sent && request_is_uncertain request_key uncertain && retried_sent &&
-                not (same_attempt old_attempt new_attempt) &&
-                log_size observed ≟ log_size retried &&
-                diagnostic_count observed ≟ S (diagnostic_count retried) &&
-                request_is_completed request_key completed &&
-                request_attempt_is request_key new_attempt completed)
+  case apply_user_command (send_text "live loss") core of
+    core_effects submitted [start_model old@(send_to _ _ key _ _)] ⇒ do
+      sent ← submit_to_transport session old "/close"
+      if not sent then pure False else do
+        result ← receive_until 2000 session [old] (request_is_uncertain key) submitted
+        case result of
+          reached_target uncertain ⇒
+            if answer_is old ["partial"] uncertain &&
+               log_size uncertain ≟ log_size submitted + 3 &&
+               diagnostic_count uncertain ≟ 0
+              then explicit_retry session old uncertain
+              else pure False
+          _ ⇒ pure False
+    _ ⇒ pure False
+
+both_completed : chat_core → Bool
+both_completed core = request_is_completed (request 1) core && request_is_completed (request 2) core
+
+two_live_requests : transport_session → IO Bool
+two_live_requests session =
+  case apply_user_command (send_text "first") (empty_core (authority 1) (conversation 1)) of
+    core_effects one [start_model first] ⇒
+      case apply_user_command (send_text "second") one of
+        core_effects both [start_model second] ⇒ do
+          first_sent ← submit_to_transport session first "/stream"
+          second_sent ← submit_to_transport session second "/stream"
+          if not (first_sent && second_sent) then pure False else do
+            result ← receive_until 2000 session [first, second] both_completed both
+            case result of
+              reached_target completed ⇒
+                if answer_is first ["first:1:0", "first:1:1", "first:1:2"] completed &&
+                   answer_is second ["second:2:0", "second:2:1", "second:2:2"] completed &&
+                   log_size completed ≟ log_size both + 10 &&
+                   diagnostic_count completed ≟ 0
+                  then do
+                    putStrLn "PASS two distinct typed streams"
+                    live_retry_test session completed
+                  else pure False
+              _ ⇒ pure False
+        _ ⇒ pure False
+    _ ⇒ pure False
 
 run_live : Text → Text → Int → IO Bool
 run_live origin trust_file protocol = do
-  opened ← open_transport origin trust_file protocol
+  opened ← open_transport (authority 1) origin trust_file protocol
   case opened of
     Nothing ⇒ pure False
-    Just session ⇒
-      case submit_request "first" (empty_core (authority 1) (conversation 1)) of
-        submitted_request after_first _ _ first_outbound ⇒
-          case submit_request "second" after_first of
-            submitted_request after_second _ _ second_outbound ⇒ do
-              first_sent ← submit_to_transport session first_outbound "/stream" "{\"prompt\":\"fixture\"}"
-              second_sent ← submit_to_transport session second_outbound "/stream" "{\"prompt\":\"fixture\"}"
-              finished ← receive_events 2000 session after_second
-              live_retry ← live_retry_test session finished
-              close_transport session
-              putStrLn ("submitted=" ++ show first_sent ++ "," ++ show second_sent ++
-                        " completed=" ++ show (request_is_completed (request 1) finished) ++
-                        "," ++ show (request_is_completed (request 2) finished) ++
-                        " diagnostics=" ++ show (diagnostic_count finished) ++
-                        " retry_admission=" ++ show retry_admission_test ++
-                        " live_loss_retry=" ++ show live_retry)
-              pure (first_sent && second_sent && request_is_completed (request 1) finished &&
-                    request_is_completed (request 2) finished && retry_admission_test && live_retry)
+    Just session ⇒ do
+      passed ← two_live_requests session
+      close_transport session
+      pure passed
 
 main : IO ()
 main = do
   arguments ← getArgs
   case arguments of
-    [_ , origin, trust_file, protocol] ⇒ do
-      passed ← run_live origin trust_file (cast protocol)
-      putStrLn (if passed then "PASS FastChat core with real HTTP transport" else "FAIL FastChat core with real HTTP transport")
+    [_, origin, trust_file, protocol] ⇒ do
+      engine_ok ← engine_failure_test
+      if not engine_ok then putStrLn "FAIL engine failure and idle" else do
+        putStrLn "PASS engine failure and idle"
+        passed ← run_live origin trust_file (cast protocol)
+        if passed
+          then do
+            putStrLn "PASS ordered explicit retry and stale rejection"
+            putStrLn "PASS FastChat core with real HTTP transport"
+          else putStrLn "FAIL FastChat core with real HTTP transport"
     _ ⇒ putStrLn "FAIL expected origin trust-file protocol"

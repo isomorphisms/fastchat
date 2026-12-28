@@ -27,32 +27,40 @@ primitive_close : AnyPtr → PrimIO ()
 
 export
 choice transport_session one_of
-  session_handle AnyPtr
+  session_handle transport_authority AnyPtr
 
 -- Configuration belongs to transport authority, never the core or renderer.
 export
-open_transport : Text → Text → Int → IO (Maybe transport_session)
-open_transport origin trust_file protocol = do
+open_transport : transport_authority → Text → Text → Int → IO (Maybe transport_session)
+open_transport owner origin trust_file protocol = do
   handle ← primIO (primitive_open origin trust_file protocol)
   valid ← primIO (primitive_valid handle)
-  pure (if valid ≟ 1 then Just (session_handle handle) else Nothing)
+  pure (if valid ≟ 1 then Just (session_handle owner handle) else Nothing)
 
 fits_foreign_identity : Number → Bool
 fits_foreign_identity value = value > 0 && value <= 2147483647
 
+-- This controlled provider accepts plain JSON text without escape sequences.
+-- Refuse inputs that require escaping instead of changing the prompt on the wire.
+plain_character : Char → Bool
+plain_character character =
+  character >= ' ' && not (character ≟ '"') && not (character ≟ '\\')
+
 export
-submit_to_transport : transport_session → model_request → Text → Text → IO Bool
-submit_to_transport (session_handle handle)
-  (send_to _ _ (request request_number) (attempt attempt_number) _) path provider_body =
-    if not (fits_foreign_identity request_number && fits_foreign_identity attempt_number)
+submit_to_transport : transport_session → model_request → Text → IO Bool
+submit_to_transport (session_handle (authority owner) handle)
+  (send_to (authority sender) _ (request request_number) (attempt attempt_number) (text_prompt prompt)) path =
+    if not (sender ≟ owner && fits_foreign_identity request_number &&
+            fits_foreign_identity attempt_number && all plain_character (unpack prompt))
       then pure False
       else do
+        let provider_body = "{\"prompt\":\"" ++ prompt ++ "\",\"attempt\":" ++ show attempt_number ++ "}"
         result ← primIO (primitive_submit handle (cast request_number) (cast attempt_number) path provider_body)
         pure (result ≟ 0)
 
 export
 cancel_transport_attempt : transport_session → request_id → attempt_id → IO Bool
-cancel_transport_attempt (session_handle handle) (request request_number) (attempt attempt_number) =
+cancel_transport_attempt (session_handle _ handle) (request request_number) (attempt attempt_number) =
   if not (fits_foreign_identity request_number && fits_foreign_identity attempt_number)
     then pure False
     else do
@@ -68,18 +76,52 @@ understand_event 5 request_key attempt_key _ = Just (response_failed request_key
 understand_event 6 request_key attempt_key _ = Just (response_connection_lost request_key attempt_key "remote acceptance/completion cannot be known")
 understand_event _ _ _ _ = Nothing
 
+public export
+choice poll_result one_of
+  transport_idle
+  transport_event model_event
+  engine_failed
+
+-- A failed engine invalidates this session. Never poll it again or silently
+-- replay an upload. A successful step may simply have nothing ready.
 export
-observe_transport : transport_session → IO (Maybe model_event)
-observe_transport (session_handle handle) = do
+poll_after_step : Int → IO poll_result → IO poll_result
+poll_after_step progress read_ready =
+  if progress ≟ 0 then read_ready else pure engine_failed
+
+read_observation : AnyPtr → IO poll_result
+read_observation handle = do
+  kind ← primIO (primitive_next handle)
+  if kind ≟ 0 then pure transport_idle else do
+    request_number ← primIO (primitive_request handle)
+    attempt_number ← primIO (primitive_attempt handle)
+    text ← primIO (primitive_text handle)
+    case understand_event kind (request (cast request_number)) (attempt (cast attempt_number)) text of
+      Nothing ⇒ pure engine_failed
+      Just event ⇒ pure (transport_event event)
+
+export
+observe_transport : transport_session → IO poll_result
+observe_transport (session_handle _ handle) = do
   progress ← primIO (primitive_step handle 5)
-  if not (progress ≟ 0) then pure Nothing else do
-    kind ← primIO (primitive_next handle)
-    if kind ≟ 0 then pure Nothing else do
-      request_number ← primIO (primitive_request handle)
-      attempt_number ← primIO (primitive_attempt handle)
-      text ← primIO (primitive_text handle)
-      pure (understand_event kind (request (cast request_number)) (attempt (cast attempt_number)) text)
+  poll_after_step progress (read_observation handle)
+
+-- Only attempts still owned by the failed session can become uncertain.
+-- Preserve completed peers and ignore an old binding after an explicit retry.
+export
+lose_pending : List model_request → chat_core → chat_core
+lose_pending [] core = core
+lose_pending (outbound@(send_to _ _ key current_attempt _) :: rest) core =
+  let lost = connection_lost_for outbound "transport polling failed"
+      updated = if request_attempt_is key current_attempt core
+                  then case request_phase_for key core of
+                    Just submitted_phase ⇒ handle_model_event lost core
+                    Just streaming_phase ⇒ handle_model_event lost core
+                    Just cancellation_pending ⇒ handle_model_event lost core
+                    _ ⇒ core
+                  else core
+  in lose_pending rest updated
 
 export
 close_transport : transport_session → IO ()
-close_transport (session_handle handle) = primIO (primitive_close handle)
+close_transport (session_handle _ handle) = primIO (primitive_close handle)

@@ -14,13 +14,17 @@ server.on('session', session => {
 server.on('stream', (stream, headers) => {
   stream.on('error', () => {});
   const path = headers[':path'];
-  console.log(`request\t${stream.session.fixtureIdentity}\t${stream.id}\t${path}`);
+  const wire = [stream.session.fixtureIdentity, stream.id, path].join('\t');
+  console.log('headers\t' + wire);
   let body = '';
   stream.on('data', bytes => { body += bytes; if (body.length > 65536) stream.close(http2.constants.NGHTTP2_CANCEL); });
   stream.on('end', async () => {
-    if (headers[':method'] !== 'POST' || headers['content-type'] !== 'application/json' || body !== '{"prompt":"fixture"}') {
+    if (headers[':method'] !== 'POST' || headers['content-type'] !== 'application/json' || !/^\{"prompt":"(alpha|beta|first|second|live loss)","attempt":[1-4]\}$/.test(body)) {
       stream.respond({':status': 400}); stream.end(); return;
     }
+    const {prompt, attempt} = JSON.parse(body);
+    console.log('request\t' + wire + '\tPOST\t' + body);
+    if (path === '/late') await new Promise(resolve => setTimeout(resolve, 250));
     stream.respond({':status': 200, 'content-type': 'text/event-stream'});
     const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
     if (path === '/reset') { await wait(30); stream.close(http2.constants.NGHTTP2_INTERNAL_ERROR); return; }
@@ -28,7 +32,8 @@ server.on('stream', (stream, headers) => {
     if (path === '/incomplete') { stream.end('data: partial\n\n'); return; }
     const count = path === '/large' ? 400 : 3;
     for (let i = 0; i < count && !stream.destroyed && !stream.closed; i++) {
-      const record = path === '/large' ? `data: ${'x'.repeat(1000)}\n\n` : `data: chunk-${i}\r\n\r\n`;
+      const tag = [prompt, attempt, i].join(':');
+      const record = 'data: ' + (path === '/large' ? (tag + ':').padEnd(1000, 'x') + '\n\n' : tag + '\r\n\r\n');
       // Split SSE lines and CRLF across application writes, with deterministic data.
       if (!stream.write(record.slice(0, 3))) await new Promise(resolve => stream.once('drain', resolve));
       if (!stream.write(record.slice(3))) await new Promise(resolve => stream.once('drain', resolve));

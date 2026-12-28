@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include "transport.h"
 #include "provider_framing.h"
 #include <curl/curl.h>
@@ -5,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 
 enum { ACTIVE_LIMIT = 2, RECEIVE_LIMIT = 65536, BODY_LIMIT = 65536,
        URL_LIMIT = 2048, HEADER_LIMIT = 16384 };
@@ -17,16 +19,25 @@ typedef struct {
   size_t read_at, count, header_bytes;
   int occupied, attached, paused, started, start_pending, terminal;
   int invalid_headers, provider_done, measured;
+  int64_t hold_until_us;
+  fc_attempt_timing timing;
   fc_sse framing;
 } request_channel;
 struct fc_transport {
   CURLM *engine;
   char origin[URL_LIMIT], ca[URL_LIMIT];
   int protocol, next_channel, invalidate_cache;
+  uint64_t engine_serial;
   request_channel requests[ACTIVE_LIMIT];
   fc_metrics metrics;
+  fc_attempt_timing last_terminal;
   fc_event observed;
 };
+int64_t fc_clock_us(void) {
+  struct timespec now;
+  if (clock_gettime(CLOCK_MONOTONIC, &now)) return -1;
+  return (int64_t)now.tv_sec * 1000000 + now.tv_nsec ÷ 1000;
+}
 static void measure_request(fc_transport *, request_channel *);
 static CURLM *new_engine(void) {
   CURLM *engine = curl_multi_init();
@@ -57,6 +68,12 @@ static size_t receive_bytes(char *data, size_t size, size_t number, void *contex
 static size_t receive_header(char *data, size_t size, size_t number, void *context) {
   request_channel *s = context;
   size_t n = size * number;
+  if (!s->header_bytes) {
+    s->timing.header_us = fc_clock_us();
+    curl_off_t connection = -1;
+    if (!curl_easy_getinfo(s->http, CURLINFO_CONN_ID, &connection))
+      s->timing.connection = connection;
+  }
   if (n > HEADER_LIMIT - s->header_bytes) { s->invalid_headers = 1; return 0; }
   s->header_bytes += n;
   if (n >= 17 && !strncasecmp(data, "content-encoding:", 17)) {
@@ -96,6 +113,8 @@ fc_transport *fc_open(const char *origin, const char *ca, int version) {
   strcpy(t->origin, origin); strcpy(t->ca, ca); t->protocol = version;
   t->engine = new_engine();
   if (!t->engine) { free(t); return NULL; }
+  t->engine_serial = 1;
+  t->metrics.handshake_us = t->metrics.first_byte_us = -1;
   return t;
 }
 void fc_close(fc_transport *t) {
@@ -105,6 +124,7 @@ void fc_close(fc_transport *t) {
 }
 int fc_submit(fc_transport *t, uint64_t request, uint64_t attempt,
               const char *path, const char *body, size_t length) {
+  int64_t submit_us = fc_clock_us();
   if (!t || !path || path[0] != '/' || path[1] == '/' || !request || !attempt ||
       (!body && length) || length > BODY_LIMIT) return -1;
   if (t->invalidate_cache) {
@@ -114,6 +134,7 @@ int fc_submit(fc_transport *t, uint64_t request, uint64_t attempt,
       CURLM *replacement = new_engine();
       if (!replacement) return -1;
       curl_multi_cleanup(t->engine); t->engine = replacement; t->invalidate_cache = 0;
+      ++t->engine_serial;
     }
   }
   for (const char *p = path; *p; ++p) if ((unsigned char)*p <= 32 || *p == '#') return -1;
@@ -124,6 +145,12 @@ int fc_submit(fc_transport *t, uint64_t request, uint64_t attempt,
   }
   if (!s || strlen(t->origin) + strlen(path) >= URL_LIMIT) return -1;
   s->occupied = 1; s->request = request; s->attempt = attempt;
+  s->timing = (fc_attempt_timing){
+    .request = request, .attempt = attempt, .engine = t->engine_serial,
+    .submit_us = submit_us, .header_us = -1, .start_us = -1, .text_us = -1,
+    .cancel_us = -1, .terminal_us = -1, .connection = -1, .handshake_us = -1,
+    .transfer_start_us = -1
+  };
   snprintf(s->url, sizeof(s->url), "%s%s", t->origin, path);
   if (length) memcpy(s->body, body, length);
   s->http = curl_easy_init();
@@ -170,6 +197,8 @@ int fc_cancel(fc_transport *t, uint64_t request, uint64_t attempt) {
   for (int i = 0; i < ACTIVE_LIMIT; ++i) {
     request_channel *s = &t->requests[i];
     if (s->occupied && s->request == request && s->attempt == attempt) {
+      if (s->timing.cancel_us < 0) s->timing.cancel_us = fc_clock_us();
+      s->hold_until_us = 0;
       if (s->terminal) return 0; /* Already observed terminal wins. */
       measure_request(t, s);
       detach(t, s); s->count = 0; s->start_pending = 0; s->terminal = FC_CANCELLED;
@@ -182,17 +211,41 @@ static void measure_request(fc_transport *t, request_channel *s) {
   if (s->measured) return;
   s->measured = 1;
   long connections = 0, version = 0;
-  curl_off_t handshake = 0, first = 0;
+  curl_off_t handshake = 0, connection = -1, transfer_start = 0;
   curl_easy_getinfo(s->http, CURLINFO_NUM_CONNECTS, &connections);
   curl_easy_getinfo(s->http, CURLINFO_HTTP_VERSION, &version);
   curl_easy_getinfo(s->http, CURLINFO_APPCONNECT_TIME_T, &handshake);
-  curl_easy_getinfo(s->http, CURLINFO_STARTTRANSFER_TIME_T, &first);
+  curl_easy_getinfo(s->http, CURLINFO_STARTTRANSFER_TIME_T, &transfer_start);
+  if (transfer_start > 0) s->timing.transfer_start_us = transfer_start;
+  if (!curl_easy_getinfo(s->http, CURLINFO_CONN_ID, &connection) && connection >= 0)
+    s->timing.connection = connection;
+  s->timing.new_connections = connections;
+  s->timing.http = version;
+  if (connections && handshake > 0) s->timing.handshake_us = handshake;
   t->metrics.new_connections += (uint64_t)connections;
   if (version) t->metrics.negotiated_http = version;
-  if (handshake) t->metrics.handshake_us = handshake;
-  if (first) t->metrics.first_byte_us = first;
 }
-int fc_step(fc_transport *t, int wait_ms) {
+int fc_active_responses(fc_transport *t) {
+  if (!t) return 0;
+  int active = 0;
+  for (int i = 0; i < ACTIVE_LIMIT; ++i) {
+    request_channel *s = &t->requests[i];
+    if (s->attached && s->started && !s->terminal) ++active;
+  }
+  return active;
+}
+int fc_hold_reader(fc_transport *t, uint64_t request, uint64_t attempt, int64_t until_us) {
+  if (!t || until_us < 0) return -1;
+  for (int i = 0; i < ACTIVE_LIMIT; ++i) {
+    request_channel *s = &t->requests[i];
+    if (s->occupied && s->request == request && s->attempt == attempt) {
+      s->hold_until_us = until_us;
+      return 0;
+    }
+  }
+  return -1;
+}
+static int advance(fc_transport *t, int wait_ms, int poll_control) {
   if (!t || wait_ms < 0 || wait_ms > 1000) return -1;
   int running = 0;
   CURLMcode progressed = curl_multi_perform(t->engine, &running);
@@ -214,19 +267,40 @@ int fc_step(fc_transport *t, int wait_ms) {
       outcome == CURLE_OK ? FC_COMPLETED : FC_UNCERTAIN;
     if (s->terminal == FC_UNCERTAIN) t->invalidate_cache = 1;
   }
+  int held = 0;
   for (int i = 0; i < ACTIVE_LIMIT; ++i) {
     request_channel *s = &t->requests[i];
     if (s->count > t->metrics.peak_queued_bytes) t->metrics.peak_queued_bytes = s->count;
+    if (!s->occupied || !wait_ms) continue;
+    if (s->hold_until_us) {
+      int64_t remaining = s->hold_until_us - fc_clock_us();
+      if (remaining > 0) {
+        held = 1;
+        if (remaining < wait_ms * 1000) wait_ms = (int)((remaining + 999) ÷ 1000);
+        continue;
+      }
+      s->hold_until_us = 0;
+    }
+    /* Never charge a network wait for data already available to a reader.
+     * One fc_next per step keeps both the engine and the peer progressing. */
+    if (!poll_control && (s->start_pending || s->count || s->terminal)) wait_ms = 0;
   }
   if (wait_ms && running && curl_multi_poll(t->engine, NULL, 0, wait_ms, NULL)) return -1;
+  if (wait_ms && !running && held) {
+    struct timespec delay = {wait_ms ÷ 1000, (wait_ms % 1000) * 1000000L};
+    nanosleep(&delay, NULL);
+  }
   return 0;
 }
+int fc_step(fc_transport *t, int wait_ms) { return advance(t, wait_ms, 0); }
+int fc_step_poll_control(fc_transport *t, int wait_ms) { return advance(t, wait_ms, 1); }
 int fc_next(fc_transport *t, fc_event *event) {
   if (!t || !event) return 0;
   for (int offset = 0; offset < ACTIVE_LIMIT; ++offset) {
     int index = (t->next_channel + offset) % ACTIVE_LIMIT;
     request_channel *s = &t->requests[index];
     if (!s->occupied) continue;
+    if (s->hold_until_us && fc_clock_us() < s->hold_until_us) continue;
     memset(event, 0, sizeof(*event));
     event->request = s->request; event->attempt = s->attempt;
     if (s->start_pending) {
@@ -242,8 +316,8 @@ int fc_next(fc_transport *t, fc_event *event) {
       if (framed < 0) { detach(t, s); s->count = 0; s->terminal = FC_FAILED; }
       else if (framed) {
         if (framed == 2) {
-          s->provider_done = 1; s->count = 0; detach(t, s); s->terminal = FC_COMPLETED;
           measure_request(t, s);
+          s->provider_done = 1; s->count = 0; detach(t, s); s->terminal = FC_COMPLETED;
         } else event->kind = FC_CHUNK;
       }
     }
@@ -251,10 +325,15 @@ int fc_next(fc_transport *t, fc_event *event) {
       s->paused = 0; ++t->metrics.pauses;
       if (curl_easy_pause(s->http, CURLPAUSE_CONT)) { detach(t, s); s->terminal = FC_UNCERTAIN; }
     }
+    if (event->kind == FC_STARTED) s->timing.start_us = fc_clock_us();
+    if (event->kind == FC_CHUNK && s->timing.text_us < 0) s->timing.text_us = fc_clock_us();
     if (!event->kind && !s->count && s->terminal) {
       event->kind = (fc_event_kind)s->terminal;
       /* EOF without provider completion is incomplete, never a successful model result. */
       if (event->kind == FC_COMPLETED && !s->provider_done) event->kind = FC_UNCERTAIN;
+      measure_request(t, s);
+      s->timing.terminal_us = fc_clock_us();
+      t->last_terminal = s->timing;
       release(t, s);
     }
     if (event->kind) { t->next_channel = (index + 1) % ACTIVE_LIMIT; return 1; }
@@ -262,6 +341,13 @@ int fc_next(fc_transport *t, fc_event *event) {
   return 0;
 }
 void fc_measure(fc_transport *t, fc_metrics *out) { if (t && out) *out = t->metrics; }
+int fc_terminal_timing(fc_transport *t, const fc_event *event, fc_attempt_timing *out) {
+  if (!t || !event || !out || !event->request || event->kind < FC_COMPLETED ||
+      t->last_terminal.request != event->request || t->last_terminal.attempt != event->attempt)
+    return -1;
+  *out = t->last_terminal;
+  return 0;
+}
 
 /* Narrow polling FFI: copies an observation before exposing decoded text.
  * Signed 32-bit identity lowering is checked in the Idriç adapter. */

@@ -2,6 +2,7 @@
 import asyncio
 import sys
 import os
+import re
 from aioquic.asyncio import QuicConnectionProtocol, serve
 from aioquic.h3.connection import H3_ALPN, H3Connection
 from aioquic.h3.events import HeadersReceived, DataReceived
@@ -57,7 +58,7 @@ class Fixture(QuicConnectionProtocol):
             if isinstance(observed, HeadersReceived):
                 headers = dict(observed.headers)
                 self.requests[observed.stream_id] = [headers, bytearray()]
-                print(f"request\t{self.identity}\t{observed.stream_id}\t{headers[b':path'].decode()}", flush=True)
+                print(f"headers\t{self.identity}\t{observed.stream_id}\t{headers[b':path'].decode()}", flush=True)
                 if observed.stream_ended:
                     self.begin(observed.stream_id)
             elif isinstance(observed, DataReceived):
@@ -73,13 +74,17 @@ class Fixture(QuicConnectionProtocol):
 
     async def respond(self, stream):
         headers, body = self.requests[stream]
-        if headers[b':method'] != b'POST' or headers.get(b'content-type') != b'application/json' or body != b'{"prompt":"fixture"}':
+        match = re.fullmatch(rb'\{"prompt":"(alpha|beta|first|second|live loss)","attempt":([1-4])\}', body)
+        if headers[b':method'] != b'POST' or headers.get(b'content-type') != b'application/json' or not match:
             self.http.send_headers(stream, [(b':status', b'400')], end_stream=True)
             self.transmit()
             return
+        path = headers[b':path']
+        print(f"request\t{self.identity}\t{stream}\t{path.decode()}\tPOST\t{body.decode()}", flush=True)
+        if path == b'/late':
+            await asyncio.sleep(.25)
         self.http.send_headers(stream, [(b':status', b'200'), (b'content-type', b'text/event-stream')])
         self.transmit()
-        path = headers[b':path']
         if path == b'/reset':
             await asyncio.sleep(.03)
             self._quic.reset_stream(stream, 0x102)
@@ -103,7 +108,8 @@ class Fixture(QuicConnectionProtocol):
             self.transmit()
             return
         for number in range(400 if path == b'/large' else 3):
-            record = (b'data: ' + b'x' * 1000 + b'\n\n') if path == b'/large' else f'data: chunk-{number}\r\n\r\n'.encode()
+            tag = b':'.join((match[1], match[2], str(number).encode()))
+            record = (b'data: ' + (tag + b':').ljust(1000, b'x') + b'\n\n') if path == b'/large' else b'data: ' + tag + b'\r\n\r\n'
             self.http.send_data(stream, record[:3], end_stream=False)
             self.http.send_data(stream, record[3:], end_stream=False)
             self.transmit()
