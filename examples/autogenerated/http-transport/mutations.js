@@ -34,6 +34,10 @@ function wire(name) {
   const log = read(name+'.server.tsv');
   const lines = log.match(/^request\t.*$/gm);
   const last = lines.at(-1);
+  if (name === 'loss-retry' || name === 'path-loss-retry') {
+    const early = log.replace(/^paired-loss\t.*\n/m,'').replace(lines[1],'paired-loss\t'+lines[0].split('\t')[1]+'\n'+lines[1]);
+    reject('premature interruption '+name,check,log,early,/loss barrier order/);
+  }
   reject('duplicate POST '+name,check,log,log+last+'\n',/server POST count/);
   reject('absent POST '+name,check,log,log.replace(last,''),/server POST count/);
   reject('wrong body '+name,check,log,log.replace(last,last.replace(/"prompt":"[^"]+"/,'"prompt":"changed"')),/exact body/);

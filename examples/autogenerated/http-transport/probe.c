@@ -100,7 +100,8 @@ static int run_case(fc_transport *t, const char *first, const char *second, cons
   int slow = poll_control || !strcmp(mode, "slow");
   int paced = slow || !strcmp(mode, "paced");
   int retry = !strcmp(mode, "retry"), warm = !strcmp(mode, "warm");
-  int cancel = !strcmp(mode, "cancel"), single = !strcmp(mode, "single");
+  int buffered = !strcmp(mode, "cancel-buffered");
+  int cancel = buffered || !strcmp(mode, "cancel"), single = !strcmp(mode, "single");
   if (!paced && !retry && !warm && !cancel && !single && strcmp(mode, "normal")) return 2;
   int width = single ? 1 : 2;
   int cancelled = 0, finished = 0, wave = 0, after_event = 0;
@@ -110,6 +111,7 @@ static int run_case(fc_transport *t, const char *first, const char *second, cons
   int64_t origin = fc_clock_us();
   if (origin < 0 || submit_wave(t, wave, width, 0, first, second)) return 2;
   if (slow && fc_hold_reader(t, 1, 1, origin + 500000)) return 3;
+  if (buffered && fc_hold_reader(t, 1, 1, origin + 35000000)) return 3;
   while (finished < width && fc_clock_us() - origin < 35000000) {
     int64_t before = fc_clock_us();
     int status = poll_control ? fc_step_poll_control(t, 5) : fc_step(t, after_event ? 0 : 5);
@@ -124,10 +126,12 @@ static int run_case(fc_transport *t, const char *first, const char *second, cons
       active_sockets = socket_fds();
       sampled = 1;
     }
+    if (buffered && fc_buffered_eof(t, 1, 1) && fc_hold_reader(t, 1, 1, 0)) return 3;
     fc_event event;
     after_event = fc_next(t, &event);
     if (!after_event) continue;
     if (cancel && event.request == 1 && event.kind == FC_CHUNK && !cancelled) {
+      if (buffered && !fc_buffered_eof(t, 1, 1)) return 3;
       if (fc_cancel(t, event.request, event.attempt)) return 3;
       cancelled = 1;
     }
@@ -183,7 +187,8 @@ static int run_case(fc_transport *t, const char *first, const char *second, cons
  * Re-exec this very probe for every trial, before the parent initializes curl.
  * Each child starts with fresh process accounting, caches and connections. */
 static int trial(char **argv, char *protocol, char *path, char *mode) {
-  char *args[] = {argv[0], argv[1], argv[2], protocol, path, "/stream", mode, NULL};
+  char *peer = !strcmp(mode, "retry") ? "/peer" : "/stream";
+  char *args[] = {argv[0], argv[1], argv[2], protocol, path, peer, mode, NULL};
   pid_t child = fork();
   if (child < 0) { perror("fork"); return 125; }
   if (!child) {

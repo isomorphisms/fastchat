@@ -7,15 +7,16 @@ const cases = {
   multiplex: [stream, stream, 'normal'],
   warm: [stream, stream, 'warm'],
   cancel: [stream, stream, 'cancel'],
+  'cancel-buffered': [stream, stream, 'cancel-buffered'],
   reset: ['/reset', stream, 'normal'],
-  'loss-retry': ['/close', stream, 'retry'],
+  'loss-retry': ['/close', '/peer', 'retry'],
   incomplete: ['/incomplete', stream, 'normal'],
   paced: ['/large', stream, 'paced'],
   'slow-consumer': ['/large', stream, 'slow'],
   'slow-poll': ['/large', stream, 'slow-poll'],
   'late-first': ['/late', stream, 'normal'],
   'late-second': [stream, '/late', 'normal'],
-  'path-loss-retry': ['/blackhole', stream, 'retry']
+  'path-loss-retry': ['/blackhole', '/peer', 'retry']
 };
 
 function submissions(name) {
@@ -66,10 +67,17 @@ function checkWire(name, protocol, text) {
   assert.deepEqual([...order].sort(), expected.map((_,i)=>i+1), 'one body per attempt');
   if (name === 'core') assert.deepEqual(order.slice(2), [3,4], 'typed loss precedes retry');
   else if (order.length === 4) assert.deepEqual(order.slice(0,2).sort(), [1,2], 'initial pair precedes next wave');
+  if (name === 'loss-retry' || name === 'path-loss-retry') {
+    const barrier = rows('paired-loss');
+    assert.deepEqual(barrier,[['paired-loss',ids[0]]],'two uploads before interruption');
+    assert.ok(log.indexOf(seen[1]) < log.indexOf(barrier[0]) &&
+              log.indexOf(barrier[0]) < log.indexOf(sessions[1]),'loss barrier order');
+  }
   if (name === 'path-loss-retry') {
     const marker = rows('blackhole');
     assert.deepEqual(marker, [['blackhole',ids[0]]], 'blackholed session');
-    assert.ok(log.indexOf(marker[0]) < log.indexOf(sessions[1]), 'recovery after path loss');
+    assert.ok(log.indexOf(rows('paired-loss')[0]) < log.indexOf(marker[0]) &&
+              log.indexOf(marker[0]) < log.indexOf(sessions[1]), 'recovery after path loss');
   }
 }
 
@@ -113,7 +121,7 @@ function checkProbe(name, protocol, text) {
     const attempt = index + 1;
     const a = String(attempt);
     const group = events.filter(r => r[2] === a);
-    const terminal = mode === 'cancel' && index === 0 ? '4' :
+    const terminal = (mode === 'cancel' || mode === 'cancel-buffered') && index === 0 ? '4' :
       (mode === 'retry' && index < 2 || path === '/reset' || path === '/incomplete') ? '6' : '3';
     assert.ok(group.length >= 2 && group.every(r => r.length === 5), 'complete trace ' + a);
     assert.deepEqual(group[0].slice(3), ['1',''], 'one start ' + a);
@@ -124,13 +132,11 @@ function checkProbe(name, protocol, text) {
     });
     const large = path === '/large';
     const partial = ['/incomplete','/close','/blackhole'].includes(path);
-    const count = large ? 400 : path === '/reset' ? 0 : partial || terminal === '4' ? 1 : 3;
+    const count = large ? 400 : path === '/reset' ? 0 : partial || path === '/peer' || terminal === '4' ? 1 : 3;
     const payloads = Array.from({length:count}, (_,i) => {
       const tag = prompt + ':' + a + ':' + i;
       return large ? (tag + ':').padEnd(1000,'x') : partial ? 'partial' : tag;
     });
-    // Only the interrupted peer can end at an arbitrary valid prefix.
-    if (mode === 'retry' && attempt === 2) payloads.splice(chunks.length);
     assert.deepEqual(chunks, payloads, 'ordered data for attempt ' + a);
     const timeRows = timings.filter(r => r[2] === a);
     assert.equal(timeRows.length, 1, 'one timing per attempt');

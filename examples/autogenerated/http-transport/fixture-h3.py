@@ -22,6 +22,7 @@ class Fixture(QuicConnectionProtocol):
         self.tasks = {}
         self.packets = 0
         self.blackholed = False
+        self.loss_routes = set()
 
     def datagram_received(self, data, addr):
         if self.blackholed:
@@ -90,18 +91,21 @@ class Fixture(QuicConnectionProtocol):
             self._quic.reset_stream(stream, 0x102)
             self.transmit()
             return
-        if path == b'/close':
-            self.http.send_data(stream, b'data: partial\n\n', end_stream=False)
+        if path in (b'/close', b'/blackhole', b'/peer'):
+            data = b':'.join((match[1], match[2], b'0')) if path == b'/peer' else b'partial'
+            self.http.send_data(stream, b'data: ' + data + b'\n\n', end_stream=False)
             self.transmit()
+            if match[1] != b'live loss':
+                self.loss_routes.add(path)
+                if len(self.loss_routes) != 2:
+                    return
+                print(f'paired-loss\t{self.identity}', flush=True)
             await asyncio.sleep(.03)
-            self.close(error_code=0x102, reason_phrase='fixture connection interruption')
-            return
-        if path == b'/blackhole':
-            self.http.send_data(stream, b'data: partial\n\n', end_stream=False)
-            self.transmit()
-            await asyncio.sleep(.03)
-            self.blackholed = True
-            print(f'blackhole\t{self.identity}', flush=True)
+            if b'/blackhole' in self.loss_routes:
+                self.blackholed = True
+                print(f'blackhole\t{self.identity}', flush=True)
+            else:
+                self.close(error_code=0x102, reason_phrase='fixture connection interruption')
             return
         if path == b'/incomplete':
             self.http.send_data(stream, b'data: partial\n\n', end_stream=True)

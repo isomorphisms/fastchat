@@ -199,7 +199,10 @@ int fc_cancel(fc_transport *t, uint64_t request, uint64_t attempt) {
     if (s->occupied && s->request == request && s->attempt == attempt) {
       if (s->timing.cancel_us < 0) s->timing.cancel_us = fc_clock_us();
       s->hold_until_us = 0;
-      if (s->terminal) return 0; /* Already observed terminal wins. */
+      /* A successful HTTP EOF can arrive with an unread provider record.
+       * Stop still owns local delivery until fc_next emits the terminal
+       * event and releases this slot. Preserve known failures and loss. */
+      if (s->terminal && s->terminal != FC_COMPLETED) return 0;
       measure_request(t, s);
       detach(t, s); s->count = 0; s->start_pending = 0; s->terminal = FC_CANCELLED;
       return 0;
@@ -233,6 +236,15 @@ int fc_active_responses(fc_transport *t) {
     if (s->attached && s->started && !s->terminal) ++active;
   }
   return active;
+}
+int fc_buffered_eof(fc_transport *t, uint64_t request, uint64_t attempt) {
+  if (!t) return 0;
+  for (int i = 0; i < ACTIVE_LIMIT; ++i) {
+    request_channel *s = &t->requests[i];
+    if (s->occupied && s->request == request && s->attempt == attempt)
+      return s->terminal == FC_COMPLETED && s->count > 0;
+  }
+  return 0;
 }
 int fc_hold_reader(fc_transport *t, uint64_t request, uint64_t attempt, int64_t until_us) {
   if (!t || until_us < 0) return -1;

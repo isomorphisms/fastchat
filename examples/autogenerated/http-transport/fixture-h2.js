@@ -28,7 +28,21 @@ server.on('stream', (stream, headers) => {
     stream.respond({':status': 200, 'content-type': 'text/event-stream'});
     const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
     if (path === '/reset') { await wait(30); stream.close(http2.constants.NGHTTP2_INTERNAL_ERROR); return; }
-    if (path === '/close') { stream.write('data: partial\n\n'); await wait(30); stream.session.destroy(); return; }
+    if (path === '/close' || path === '/peer') {
+      const session = stream.session;
+      stream.write(path === '/close' ? 'data: partial\n\n' : 'data: ' + prompt + ':' + attempt + ':0\n\n');
+      // The typed loss has one active request. In the two-request experiment
+      // do not let a timer on the first POST race the second submission.
+      if (prompt !== 'live loss') {
+        session.lossRoutes ??= new Set();
+        session.lossRoutes.add(path);
+        if (session.lossRoutes.size !== 2) return;
+        console.log('paired-loss\t' + session.fixtureIdentity);
+      }
+      await wait(30);
+      session.destroy();
+      return;
+    }
     if (path === '/incomplete') { stream.end('data: partial\n\n'); return; }
     const count = path === '/large' ? 400 : 3;
     for (let i = 0; i < count && !stream.destroyed && !stream.closed; i++) {

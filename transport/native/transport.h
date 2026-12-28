@@ -50,5 +50,6 @@ int fc_active_responses(fc_transport *);
 /* Probe controls. Hold one reader while continuing to service the peer.
  * The polling control deliberately restores the former post-perform wait. */
 int fc_hold_reader(fc_transport *, uint64_t request, uint64_t attempt, int64_t until_us);
+int fc_buffered_eof(fc_transport *, uint64_t request, uint64_t attempt);
 int fc_step_poll_control(fc_transport *, int maximum_wait_ms);
 #endif
