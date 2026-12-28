@@ -148,7 +148,11 @@ The Android job takes the packaged dual-protocol ARMv7 probe from the same
 workflow run. It validates the archive, revision, ELF type and payload hashes,
 then checks the probe and certificate again after transfer. It requires an
 Android 11 x86-64 emulator advertising a 32-bit ARM native bridge. The guest
-uses the emulator's host loopback alias for both TCP and UDP. The same checker
+uses the emulator's host loopback alias for both TCP and UDP. The API 30
+translator [failed to fork](https://github.com/isomorphisms/fastchat/actions/runs/52407447624/artifacts/18098495401)
+before any request. The host therefore launches each trial separately via ADB
+in the same order, logging every exit. The native paired launcher is checked
+on Linux and still needs a physical run. The same checker
 reconciles the guest client with both server traces. The guest identity, exit
 status and traces belong in a separate artifact. This checks the standalone
 ELF and fixture behavior under translation. It cannot answer the MIRO A1

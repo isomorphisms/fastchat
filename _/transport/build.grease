@@ -54,6 +54,9 @@ sed '/^index /d' "$root/_/transport/curl-small-windows.patch" > "$output/curl-ex
 cmp "$output/curl.patch" "$output/curl-expected.patch"
 
 cd "$output/openssl"
+# Both builds use the pinned upstream revision's date for the OpenSSL
+# build string. A wall-clock timestamp can change the stripped ELF.
+setglobal ENV.SOURCE_DATE_EPOCH = $(git -C "$sources/openssl" show -s --format=%ct HEAD)
 env CC="$compiler" "$sources/openssl/Configure" "$openssl_target" @configure_target \
   no-shared no-tests no-apps no-module no-legacy --prefix="$prefix" --libdir=lib
 make -j "$jobs" build_libs > "$output/openssl-build.log" 2>&1

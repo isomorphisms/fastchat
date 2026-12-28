@@ -6,7 +6,39 @@ const {execFileSync} = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const {capture,digest,withCertificate} = require('./qualify.js');
-const {grade,serve} = require('./compare.js');
+const {grade,serve,pairs,workloads} = require('./compare.js');
+const {cases} = require('./observations.js');
+
+// API 30's ARMv7 bridge returns EFAULT for the probe's fork(). Dispatch
+// each standalone trial from the host. The probe still owns all timings,
+// transport state and requests, including both waves of a warm trial.
+async function trials(directory,identity,record,executable,trust) {
+  identity.dispatch = 'one adb shell invocation per ARM trial';
+  identity.exits = [];
+  const log = path.join(directory,'client.tsv');
+  const errors = path.join(directory,'client.stderr');
+  fs.writeFileSync(log,'');
+  fs.writeFileSync(errors,'');
+  for (const [pair,order] of pairs.entries()) {
+    for (const name of workloads) {
+      for (const protocol of order) {
+        const key = [pair,protocol,name].join('\t');
+        const args = ['-e','shell','-T',executable,'https://10.0.2.2:9443',trust,protocol,...cases[name]];
+        fs.appendFileSync(log,'trial\t'+key+'\n');
+        const client = capture('adb',args);
+        const timer = setTimeout(()=>client.child.kill('SIGKILL'),60000);
+        const status = await client.done;
+        clearTimeout(timer);
+        identity.exits.push({pair,protocol,name,...status});
+        record(identity);
+        fs.appendFileSync(log,client.out+'exit\t'+status.code+'\n');
+        if (client.err) fs.appendFileSync(errors,key+'\n'+client.err);
+        console.log(key,status.code,client.err.slice(-200));
+      }
+    }
+  }
+  assert.ok(identity.exits.every(item=>item.code === 0),'one or more Android trials failed');
+}
 
 async function exercise(archiveDir,directory,python) {
   fs.mkdirSync(directory,{recursive:true});
@@ -52,17 +84,8 @@ async function exercise(archiveDir,directory,python) {
         assert.equal(adb('shell','sha256sum',target).split(/\s+/)[0],digest(source));
       }
       adb('shell','chmod','700',executable);
-      await serve(directory,python,cert,key,'127.0.0.1','9443',async()=>{
-        const client = capture('adb',['-e','shell','-T',executable,'https://10.0.2.2:9443',trust,'paired']);
-        const timer = setTimeout(()=>client.child.kill('SIGKILL'),300000);
-        const status = await client.done;
-        clearTimeout(timer);
-        fs.writeFileSync(path.join(directory,'client.tsv'),client.out);
-        fs.writeFileSync(path.join(directory,'client.stderr'),client.err);
-        identity.exit = status;
-        record(identity);
-        assert.equal(status.code,0,client.err.slice(-800)+' '+client.out.slice(-500));
-      });
+      await serve(directory,python,cert,key,'127.0.0.1','9443',
+        ()=>trials(directory,identity,record,executable,trust));
     },'IP:10.0.2.2');
     identity.attempts = grade(directory);
     identity.result = 'PASS';
