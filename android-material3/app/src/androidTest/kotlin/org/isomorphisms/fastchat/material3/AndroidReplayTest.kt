@@ -19,6 +19,40 @@ import org.junit.Test
 class AndroidReplayTest {
     @get:Rule val compose = createComposeRule()
 
+    @Test fun refusedPromptRemainsEditableOnTheSameController() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val folder = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "refused").toFile()
+        val owner = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val controller = ChatController(owner, {
+                // A tiny test policy exercises real refusal and recovery without laying out 512 KiB.
+                val store = FileEventStore(folder, syncDirectory = { directory ->
+                    val fd = Os.open(directory.absolutePath, OsConstants.O_RDONLY, 0)
+                    try { Os.fsync(fd) } finally { Os.close(fd) }
+                })
+                object : EventStore by store {
+                    override fun promptRefusal(prompt: String) =
+                        if (prompt.length > 8) "Shorten the message." else store.promptRefusal(prompt)
+                }
+            })
+            val slot = SendSlot(owner)
+            compose.setContent { MaterialTheme { ConversationScreen(controller, slot, "Draft") } }
+            compose.waitUntil(15000) { !controller.state.value.loading }
+            compose.onNodeWithTag("composer").performTextReplacement("keep this draft")
+            compose.onNodeWithTag("send").performClick()
+            compose.waitUntil(15000) { controller.state.value.notice != null }
+            compose.onNodeWithText("Send declined", substring = true).performClick()
+            compose.onNodeWithTag("composer").assertTextContains("keep this draft")
+            compose.onNodeWithTag("composer").performTextReplacement(":short")
+            compose.onNodeWithTag("send").performClick()
+            compose.waitUntil(15000) { controller.state.value.messages.lastOrNull()?.phase == Phase.Completed }
+            assertEquals(listOf(":short"), controller.state.value.messages.filter { it.fromUser }.map { it.text })
+        } finally {
+            runBlocking { owner.coroutineContext.job.cancelAndJoin() }
+            folder.deleteRecursively()
+        }
+    }
+
     @Test fun stopAndRestart() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val reopening = InstrumentationRegistry.getArguments().getString("restart") == "after"

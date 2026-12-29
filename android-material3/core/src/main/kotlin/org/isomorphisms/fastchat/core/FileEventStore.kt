@@ -83,13 +83,14 @@ class FileEventStore(
             } catch (failure: Throwable) { file.close(); throw failure }
         }
         try {
+            // A whole frame may still be in the page cache if the previous owner died
+            // between write and sync. Establish durability before admitting any prefix.
+            syncFile(file)
             // An earlier failed create/sync may have left an empty file at this path.
-            if (file.length() == 0L) { syncFile(file); syncDirectory(directory) }
+            if (file.length() == 0L) syncDirectory(directory)
             replay()
         } catch (failure: Throwable) {
-            close()
-            val prefix = recovered
-            if (exposeValidPrefix && failure is Exception && prefix != null) throw RefusedTail(prefix, failure)
+            try { close() } catch (closing: Throwable) { failure.addSuppressed(closing) }
             throw failure
         }
     }
@@ -141,6 +142,15 @@ class FileEventStore(
         check(frameHeader(buffer, frame.offset, frame.firstIndex) == frame) { "Journal frame changed" }
         return decode(frame, buffer.array(), HEADER_BYTES)
     }
+    // Only validation of bytes already read can produce a read-only prefix. Failures
+    // reading, truncating or syncing the file must reach the owner as I/O errors.
+    private inline fun <T> verifyRecord(prefix: State, verify: () -> T): T {
+        try { return verify() }
+        catch (failure: Exception) {
+            if (exposeValidPrefix && prefix.cursor.sequence > 0L) throw RefusedTail(prefix, failure)
+            throw failure
+        }
+    }
     private fun replay() {
         var boundary = 0L
         var state = State(conversation, authority)
@@ -152,31 +162,55 @@ class FileEventStore(
             val available = minOf(end - boundary, HEADER_BYTES.toLong()).toInt()
             header.clear()
             file.readFully(header.array(), 0, available)
-            if (available < HEADER_BYTES) {
-                // Refuse arbitrary trailing bytes. A real short write is a prefix of FCM2.
-                check(validHeaderPrefix(header, available)) {
-                    "Unrecognized partial journal header at $boundary"
+            val frame = verifyRecord(state) {
+                if (available < HEADER_BYTES) {
+                    // Refuse arbitrary trailing bytes. A real short write is a prefix of FCM2.
+                    check(validHeaderPrefix(header, available)) {
+                        "Unrecognized partial journal header at $boundary"
+                    }
+                    return@verifyRecord null
                 }
-                break
-            }
-            val frame = frameHeader(header, boundary, index.size)
-            if (frame.magic == MAGIC) currentFormat = true
-            else check(!currentFormat) { "Legacy frame after FCM2 at $boundary" }
-            if (end - file.filePointer < frame.length) {
-                // FCM1 checked only the payload. A flipped length could otherwise erase intact frames.
-                check(frame.magic == MAGIC) { "Ambiguous legacy journal length at $boundary" }
-                break
-            }
-            val batch = decode(frame, ByteArray(frame.length).also(file::readFully), 0)
-            state = state.applyBatch(batch, this::chunk)
+                val candidate = frameHeader(header, boundary, index.size)
+                if (candidate.magic == MAGIC) currentFormat = true
+                else check(!currentFormat) { "Legacy frame after FCM2 at $boundary" }
+                if (end - boundary - HEADER_BYTES < candidate.length) {
+                    // FCM1 checked only the payload. A flipped length could otherwise erase intact frames.
+                    check(candidate.magic == MAGIC) { "Ambiguous legacy journal length at $boundary" }
+                    return@verifyRecord null
+                }
+                candidate
+            } ?: break
+            val bytes = ByteArray(frame.length).also(file::readFully)
+            val batch = verifyRecord(state) { decode(frame, bytes, 0) }
+            state = verifyRecord(state) { state.applyBatch(batch, this::chunk) }
             publish(frame, batch.size)
-            recovered = state
             boundary = file.filePointer
         }
         if (boundary != end) { file.setLength(boundary); syncFile(file) }
         extent = Extent(boundary, boundary, boundary, Long.MAX_VALUE)
         recovered = state
     }
+    override fun promptRefusal(prompt: String): String? {
+        // Count without allocating a second copy. Stop at the limit, even on a very large paste.
+        var bytes = 0
+        var index = 0
+        while (index < prompt.length) {
+            val c = prompt[index++]
+            bytes += when {
+                c.code < 0x80 -> 1
+                c.code < 0x800 -> 2
+                c.isHighSurrogate() && index < prompt.length && prompt[index].isLowSurrogate() -> {
+                    index++
+                    4
+                }
+                c.isSurrogate() -> return "The message contains an incomplete Unicode character."
+                else -> 3
+            }
+            if (bytes > MAX_TEXT_BYTES) return "Shorten the message to ${MAX_TEXT_BYTES / 1024} KiB of UTF-8 or less."
+        }
+        return super.promptRefusal(prompt)
+    }
+
     override fun append(events: List<Event>): List<StoredEvent> {
         check(!poisoned) { "Store unavailable after failed write; reopen required" }
         require(events.size in 1..MAX_EVENTS)

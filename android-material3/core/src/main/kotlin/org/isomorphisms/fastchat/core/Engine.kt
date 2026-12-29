@@ -19,6 +19,8 @@ interface EventStore : AutoCloseable {
         }
         return state
     }
+    /** Side-effect-free checks on the owner's worker, before any attempt or journal write. */
+    fun promptRefusal(prompt: String): String? = if (prompt.isBlank()) "Enter a message." else null
     fun append(events: List<Event>): List<StoredEvent>
 }
 
@@ -61,6 +63,11 @@ class Engine(private val store: EventStore) {
         return request to previous.attempt
     }
     fun observe(observation: Observation): Boolean {
+        // Idriç model_event excludes local commands, even if that command is legal now.
+        when (observation.kind) {
+            Kind.UserSubmitted, Kind.AttemptSubmitted, Kind.CancellationRequested, Kind.RetryRequested -> return false
+            Kind.Started, Kind.Chunk, Kind.Tool, Kind.Completed, Kind.Cancelled, Kind.Failed, Kind.Uncertain -> Unit
+        }
         if (observation.authority != state.authority) return false
         val previous = state.request(observation.request) ?: return false
         if (previous.attempt != observation.attempt) return false

@@ -23,11 +23,11 @@ import kotlinx.coroutines.*
 import org.isomorphisms.fastchat.core.*
 
 class SendSlot(private val scope: CoroutineScope) {
-    class Submission(val revision: Long, val result: Deferred<Boolean>)
+    class Submission(val revision: Long, val readingRevision: Long, val result: Deferred<Boolean>)
     var pending by mutableStateOf<Submission?>(null)
         private set
-    fun begin(revision: Long, text: String, send: suspend (String) -> Boolean) {
-        if (pending == null) pending = Submission(revision, scope.async { send(text) })
+    fun begin(revision: Long, readingRevision: Long, text: String, send: suspend (String) -> Boolean) {
+        if (pending == null) pending = Submission(revision, readingRevision, scope.async { send(text) })
     }
     fun finish(submission: Submission) { if (pending === submission) pending = null }
 }
@@ -49,20 +49,24 @@ fun ConversationContent(state: ScreenState, onSend: suspend (String) -> Boolean,
     val sending = slot ?: remember(scope) { SendSlot(scope) }
     val listState = rememberLazyListState()
     var followLatest by rememberSaveable { mutableStateOf(true) }
+    var readingRevision by rememberSaveable { mutableLongStateOf(0L) }
     val pending = sending.pending
     LaunchedEffect(pending) {
         if (pending != null) {
             val admitted = pending.result.await()
             if (admitted && sending.pending === pending && revision == pending.revision) {
                 draft = TextFieldValue()
-                followLatest = true
+                if (readingRevision == pending.readingRevision) followLatest = true
             }
             sending.finish(pending)
         }
     }
     LaunchedEffect(listState) {
         listState.interactionSource.interactions.collect { interaction ->
-            if (interaction is DragInteraction.Start) followLatest = false
+            if (interaction is DragInteraction.Start) {
+                readingRevision++
+                followLatest = false
+            }
         }
     }
     // Stable row identities and explicit following keep updates from pulling a reader out of older text.
@@ -96,7 +100,7 @@ fun ConversationContent(state: ScreenState, onSend: suspend (String) -> Boolean,
                 minLines = 1, maxLines = 5, modifier = Modifier.weight(1f).testTag("composer"))
             Button(enabled = !state.loading && state.error == null && !state.loadingFixture && pending == null && draft.text.isNotBlank(),
                 modifier = Modifier.testTag("send"), onClick = {
-                    sending.begin(revision, draft.text, onSend)
+                    sending.begin(revision, readingRevision, draft.text, onSend)
                 }) { Text("Send") }
         }
     }

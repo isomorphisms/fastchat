@@ -179,4 +179,66 @@ class FrameTest {
         }
         FileEventStore(dir).use { Engine(it).submit("now durable") }
     }
+
+    @Test fun oneFileSyncPerOpenRegardlessOfFrameCount() = fresh { dir, path ->
+        val operations = mutableListOf<String>()
+        fun open() = FileEventStore(dir,
+            syncFile = { operations.add("file ${it.length()}"); it.fd.sync() },
+            syncDirectory = { operations.add("directory") })
+        open().use {
+            assertEquals(listOf("file 0", "directory"), operations)
+            val engine = Engine(it)
+            repeat(8) { n -> engine.submit("request $n") }
+        }
+        operations.clear()
+        open().use {
+            assertEquals(path.length(), it.extent.durable)
+            assertEquals(8, it.replayState().requests.size)
+            assertEquals(16L, Engine(it).state.cursor.sequence)
+            assertEquals(listOf("file ${path.length()}"), operations)
+        }
+    }
+
+    @Test fun readOnlyAnswerRequiresASuccessfulRecoverySync() = fresh { dir, path ->
+        FileEventStore(dir).use {
+            val engine = Engine(it)
+            Fixtures.events(engine.submit("first")).forEach { event -> assertTrue(engine.observe(event)) }
+            engine.submit("corrupt this command")
+        }
+        val damaged = path.readBytes()
+        damaged[damaged.lastIndex] = (damaged.last().toInt() xor 1).toByte()
+        path.writeBytes(damaged)
+        val refused = IOException("cannot sync recovered commands")
+        assertSame(refused, assertThrows(IOException::class.java) {
+            FileEventStore(dir, exposeValidPrefix = true, syncFile = { throw refused }).close()
+        })
+        assertArrayEquals(damaged, path.readBytes())
+        var syncs = 0
+        val history = assertThrows(RefusedTail::class.java) {
+            FileEventStore(dir, exposeValidPrefix = true, syncFile = { it.fd.sync(); syncs++ }).close()
+        }
+        assertEquals(1, syncs)
+        assertEquals(Phase.Completed, history.prefix.requests.single().phase)
+        assertEquals(Fixtures.response, history.prefix.messages().last().text)
+        assertArrayEquals(damaged, path.readBytes())
+    }
+
+    @Test fun failedTruncationSyncCannotPublishAPrefix() = fresh { dir, path ->
+        FileEventStore(dir).use { Engine(it).submit("keep") }
+        val intact = path.readBytes()
+        path.appendBytes("FCM2".toByteArray())
+        val torn = path.readBytes()
+        val refused = IOException("cannot sync repaired journal")
+        val lengths = mutableListOf<Long>()
+        assertSame(refused, assertThrows(IOException::class.java) {
+            FileEventStore(dir, exposeValidPrefix = true, syncFile = {
+                lengths.add(it.length())
+                if (it.length() == intact.size.toLong()) throw refused
+                it.fd.sync()
+            }).close()
+        })
+        assertEquals(listOf(torn.size.toLong(), intact.size.toLong()), lengths)
+        assertArrayEquals(intact, path.readBytes())
+        FileEventStore(dir).use { assertEquals("keep", it.replayState().requests.single().prompt) }
+    }
 }

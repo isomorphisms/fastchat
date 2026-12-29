@@ -119,6 +119,27 @@ class ConversationScreenTest {
         } finally { owner.cancel() }
     }
 
+    @Test fun readingGestureAfterSendWinsOverLateAdmission() {
+        val ticket = CompletableDeferred<Boolean>()
+        val history = (1..80).map { Message("$it:user", RequestId(it.toLong()), true, "Earlier $it", Phase.Completed) }
+        val state = mutableStateOf(ScreenState(loading = false, messages = history))
+        compose.setContent { MaterialTheme { ConversationContent(state.value, { ticket.await() }, { _, _ -> }, { _, _ -> }, {}) } }
+        compose.onNodeWithTag("composer").performTextReplacement("sending")
+        compose.onNodeWithTag("send").performClick()
+        compose.onNodeWithTag("messages").performTouchInput { swipeDown() }
+        compose.onNodeWithText("Latest messages").assertExists()
+        val anchor = compose.onAllNodes(hasText("Earlier ", substring = true)).fetchSemanticsNodes().first()
+        val label = anchor.config[SemanticsProperties.Text].first().text
+        val top = anchor.boundsInRoot.top
+        compose.runOnIdle {
+            state.value = state.value.copy(messages = history + Message("81:user", RequestId(81), true, "sending", Phase.Submitted))
+            ticket.complete(true)
+        }
+        compose.onNodeWithTag("composer").assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString("")))
+        compose.onNodeWithText("Latest messages").assertExists()
+        assertEquals(top, compose.onNodeWithText(label).fetchSemanticsNode().boundsInRoot.top, 1f)
+    }
+
     /** Feed frozen FC-D1 bytes directly to Compose, bypassing scheduling, transport and journal. */
     @Test fun presentFrozenShortReply() {
         val instrument = InstrumentationRegistry.getInstrumentation()

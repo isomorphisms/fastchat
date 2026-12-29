@@ -202,6 +202,8 @@ tasks.register("runM3EmulatorTests") {
         }
         val first = exercise("before", setOf(
             "presentFrozenShortReply",
+            "readingGestureAfterSendWinsOverLateAdmission",
+            "refusedPromptRemainsEditableOnTheSameController",
             "stopAndRestart",
             "manualRetrySurvivesRecreationAndTwoViewsShareOnlyTheirConversation",
             "unicodeInputSurvivesStateRestorationAndSendsExactText",
@@ -215,7 +217,7 @@ tasks.register("runM3EmulatorTests") {
         check(screenshot.length() > 0)
         // Start a new process with the same app-private files. Keep the debug installation intact.
         adb("shell", "am", "force-stop", "$m3Id.debug")
-        val recovered = exercise("after", setOf("stopAndRestart"), "-e", "class", "$m3Id.AndroidReplayTest")
+        val recovered = exercise("after", setOf("stopAndRestart"), "-e", "class", "$m3Id.AndroidReplayTest#stopAndRestart")
         val count = first + recovered
         receipt.resolveSibling("m3-emulator.tsv").writeText(receipt.readText() +
             "emulator_api\t$sdk\nemulator_abi\t$abi\nemulator_fingerprint\t$fingerprint\n" +

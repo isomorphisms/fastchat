@@ -82,7 +82,11 @@ class ChatController(private val scope: CoroutineScope, private val storeFactory
     private fun start(request: ModelRequest) {
         attempts[request.attempt] = scope.launch {
             val reason = try {
-                transport.events(request).collect { receive(it) }
+                transport.events(request).collect { event ->
+                    // An adapter for one stream cannot speak for another live attempt.
+                    if (event.authority == request.authority && event.request == request.request &&
+                        event.attempt == request.attempt) receive(event)
+                }
                 "Transport ended without a completion acknowledgement"
             } catch (failure: Exception) {
                 // A nested transport timeout can throw CancellationException while this
@@ -131,6 +135,11 @@ class ChatController(private val scope: CoroutineScope, private val storeFactory
                             is Command.Send -> {
                                 if (!hasRoom("Send")) {
                                     command.result.complete(false)
+                                    continue
+                                }
+                                val refusal = store.promptRefusal(command.text)
+                                if (refusal != null) {
+                                    command.result.complete(refused("Send", refusal))
                                     continue
                                 }
                                 val outbound = engine.submit(command.text)
