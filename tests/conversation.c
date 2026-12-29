@@ -143,6 +143,66 @@ static void response_cases(void) {
     remove_directory(path);
     puts("PASS empty, one/many chunks, every UTF-8 cut, disk-first visibility, duplicate terminal, completed replay");
 }
+/* Mutate real records, then repair their CRCs so each refusal exercises
+   semantic admission rather than an accidental checksum failure. */
+static void stamp(unsigned char *record) {
+    size_t length ← record[4];
+    memset(record + 60, 0, 4);
+    uint32_t crc ← checksum_bytes(0xffffffffu, record, length);
+    for (int i ← 0; i < 4; i ← i + 1) record[60 + i] ← (unsigned char)(crc >> (8 * i));
+}
+static void replay_contract_cases(void) {
+    for (int change ← 0; change <= 6; change ← change + 1) {
+        Conversation conversation;
+        char path[64];
+        fresh_conversation(&conversation, path);
+        feed_bytes(&conversation, (const unsigned char *)"ab", 2);
+        assert(commit_stored_prefix(&conversation) == FC_OK);
+        feed_bytes(&conversation, (const unsigned char *)"cd", 2);
+        finish_conversation(&conversation);
+        unsigned char history[69 + 4 * 64], copy[sizeof(history)];
+        size_t size ← sizeof(history);
+        int fd ← conversation.journal;
+        assert(conversation.journal_end == size && pread(fd, history, size, 0) == (ssize_t)size);
+        unsigned char *start ← history + 69, *first ← start + 64, *second ← first + 64;
+        unsigned char *done ← second + 64;
+        if (change == 1) {
+            history[4] ← 64;
+            history[48] ← 0;
+            stamp(history);
+            memmove(history + 64, start, size - 69);
+            size ← size - 5;
+        } else if (change == 2) {
+            history[68] ← 0xe2;
+            stamp(history);
+        } else if (change == 3) {
+            memcpy(start + 32, first + 32, 12);
+            stamp(start);
+        } else if (change == 4) {
+            memmove(second, done, 64);
+            second[8] ← 4;
+            stamp(second);
+            size ← size - 64;
+        } else if (change == 5) {
+            memcpy(second + 32, first + 32, 12);
+            stamp(second);
+        } else if (change == 6) done[4] ← 65;
+        assert(pwrite(fd, history, size, 0) == (ssize_t)size);
+        assert(ftruncate(fd, (off_t)size) == 0 && fsync(fd) == 0);
+        conversation_close(&conversation);
+        assert(conversation_open(&conversation, path) == (change ? FC_CORRUPT : FC_OK));
+        if (!change) {
+            assert(conversation.phase == COMPLETED && conversation.measurements.barrier_count >= 2);
+            expect_bytes(&conversation, (const unsigned char *)"abcd", 4);
+        }
+        struct stat status;
+        assert(fstat(conversation.journal, &status) == 0 && status.st_size == (off_t)size);
+        assert(pread(conversation.journal, copy, size, 0) == (ssize_t)size && !memcmp(copy, history, size));
+        conversation_close(&conversation);
+        remove_directory(path);
+    }
+    puts("PASS growing prefixes and unchanged refusal of impossible prompts, extents and tail lengths");
+}
 static void cancellation_cases(void) {
     Conversation pending;
     char pending_path[] ← "/tmp/fastchat-cancel-XXXXXX";
@@ -150,8 +210,11 @@ static void cancellation_cases(void) {
     assert(conversation_open(&pending, pending_path) == FC_OK);
     assert(submit_text(&pending, "hello", 5) == FC_OK);
     assert(admit_event(&pending, pending.request, pending.attempt, CANCEL_REQUEST) == FC_OK);
-    feed_bytes(&pending, (const unsigned char *)"pending", 7);
+    assert(store_response_bytes(&pending, pending.request, pending.attempt, "pending", 7).result == FC_REJECTED);
+    assert(admit_event(&pending, pending.request, pending.attempt, COMPLETE) == FC_REJECTED);
     assert(admit_event(&pending, pending.request, pending.attempt, START) == FC_OK);
+    assert(admit_event(&pending, pending.request, pending.attempt, START) == FC_REJECTED);
+    feed_bytes(&pending, (const unsigned char *)"pending", 7);
     finish_conversation(&pending);
     conversation_close(&pending);
     assert(conversation_open(&pending, pending_path) == FC_OK && pending.phase == COMPLETED);
@@ -164,6 +227,7 @@ static void cancellation_cases(void) {
         fresh_conversation(&conversation, path);
         feed_bytes(&conversation, (const unsigned char *)"a", 1);
         assert(admit_event(&conversation, conversation.request, conversation.attempt, CANCEL_REQUEST) == FC_OK);
+        assert(admit_event(&conversation, conversation.request, conversation.attempt, START) == FC_REJECTED);
         feed_bytes(&conversation, (const unsigned char *)"b", 1);
         Event first ← cancellation_wins ? CANCEL_ACK : COMPLETE;
         Event late ← cancellation_wins ? COMPLETE : CANCEL_ACK;
@@ -212,6 +276,7 @@ static void interrupted_cases(void) {
     uint64_t old_request ← conversation.request;
     assert(retry_request(&conversation) == FC_OK);
     assert(conversation.request == old_request && conversation.attempt != old_attempt);
+    assert(conversation.prompt_length == 5 && !memcmp(conversation.prompt, "hello", 5));
     uint64_t sequence ← conversation.sequence;
     assert(admit_event(&conversation, old_request, old_attempt, COMPLETE) == FC_REJECTED);
     assert(store_response_bytes(&conversation, old_request, old_attempt, "late", 4).result == FC_REJECTED);
@@ -411,6 +476,10 @@ static int benchmark_response(const char *mode, const char *path) {
     if (!ram) {
         assert(conversation_open(&conversation, path) == FC_OK);
         assert(conversation.phase == IDLE);
+    }
+    double send_cpu ← clock_seconds(CLOCK_PROCESS_CPUTIME_ID);
+    double send_time ← clock_seconds(CLOCK_MONOTONIC);
+    if (!ram) {
         assert(submit_text(&conversation, "benchmark", 9) == FC_OK);
         assert(admit_event(&conversation, conversation.request, conversation.attempt, START) == FC_OK);
     }
@@ -455,13 +524,17 @@ static int benchmark_response(const char *mode, const char *path) {
         displayed_crc ← checksum_bytes(displayed_crc, viewport, count);
         shown ← shown + count;
     }
-    double drain_latency ← clock_seconds(CLOCK_MONOTONIC) - terminal;
+    double drained ← clock_seconds(CLOCK_MONOTONIC);
+    double drain_latency ← drained - terminal;
+    double total_cpu ← clock_seconds(CLOCK_PROCESS_CPUTIME_ID) - send_cpu;
+    double total ← drained - send_time;
     long peak_rss ← image_peak_kib();
     if (ram) {
-        printf("mode\tpeak_rss_kib\tsteady_rss_kib\tresponse_bytes\tdata_bytes\tjournal_bytes\twrites\tmax_write\tmax_view\tfirst_text_ms\tterminal_first_window_ms\tterminal_drain_ms\tgeneration_cpu_ms\treplay_ms\tresponse_crc\n");
-        printf("ram\t%ld\t%ld\t%zu\t0\t0\t0\t0\t%u\t%.3f\t%.3f\t%.3f\t%.3f\tNOT_APPLICABLE\t%08x\n",
+        printf("mode\tpeak_rss_kib\tsteady_rss_kib\tresponse_bytes\tdata_bytes\tjournal_bytes\twrites\tmax_write\tmax_view\tfirst_text_ms\tterminal_first_window_ms\tterminal_drain_ms\tgeneration_cpu_ms\treplay_ms\tresponse_crc\tsend_drain_cpu_ms\tsend_drain_ms\tsend_first_read_ms\n");
+        printf("ram\t%ld\t%ld\t%zu\t0\t0\t0\t0\t%u\t%.3f\t%.3f\t%.3f\t%.3f\tNOT_APPLICABLE\t%08x\t%.3f\t%.3f\t%.3f\n",
                peak_rss, steady_rss, control.length, FC_VIEW_BYTES, first_visible * 1000,
-               first_final * 1000, drain_latency * 1000, generating_cpu * 1000, displayed_crc);
+               first_final * 1000, drain_latency * 1000, generating_cpu * 1000, displayed_crc,
+               total_cpu * 1000, total * 1000, (began - send_time + first_visible) * 1000);
         free(control.bytes);
     } else {
         StoreMeasurements measurements ← conversation.measurements;
@@ -472,13 +545,14 @@ static int benchmark_response(const char *mode, const char *path) {
         double replay_time ← clock_seconds(CLOCK_MONOTONIC) - replay_began;
         assert(conversation.response_crc == displayed_crc && conversation.extents.committed == shown);
         conversation_close(&conversation);
-        printf("mode\tpeak_rss_kib\tsteady_rss_kib\tresponse_bytes\tdata_bytes\tjournal_bytes\twrites\tmax_write\tmax_view\tfirst_text_ms\tterminal_first_window_ms\tterminal_drain_ms\tgeneration_cpu_ms\treplay_ms\tresponse_crc\n");
-        printf("%s\t%ld\t%ld\t%llu\t%llu\t%llu\t%llu\t%zu\t%zu\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%08x\n",
+        printf("mode\tpeak_rss_kib\tsteady_rss_kib\tresponse_bytes\tdata_bytes\tjournal_bytes\twrites\tmax_write\tmax_view\tfirst_text_ms\tterminal_first_window_ms\tterminal_drain_ms\tgeneration_cpu_ms\treplay_ms\tresponse_crc\tsend_drain_cpu_ms\tsend_drain_ms\tsend_first_read_ms\n");
+        printf("%s\t%ld\t%ld\t%llu\t%llu\t%llu\t%llu\t%zu\t%zu\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%08x\t%.3f\t%.3f\t%.3f\n",
                mode, peak_rss, steady_rss, (unsigned long long)shown,
                (unsigned long long)measurements.data_bytes, (unsigned long long)measurements.journal_bytes,
                (unsigned long long)measurements.write_count, measurements.maximum_write, measurements.maximum_view,
                first_visible * 1000, first_final * 1000, drain_latency * 1000,
-               generating_cpu * 1000, replay_time * 1000, displayed_crc);
+               generating_cpu * 1000, replay_time * 1000, displayed_crc,
+               total_cpu * 1000, total * 1000, (began - send_time + first_visible) * 1000);
     }
     return 0;
 }
@@ -783,6 +857,7 @@ int main(int argc, char **argv) {
     giant_framed_offer_case();
     prefix_visibility_case();
     response_cases();
+    replay_contract_cases();
     cancellation_cases();
     interrupted_cases();
     process_death_case();
