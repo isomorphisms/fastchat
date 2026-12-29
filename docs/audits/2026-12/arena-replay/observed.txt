@@ -1,0 +1,20 @@
+FastChat 1b8d9836b695c2bc5404581f588e3ac1ce8fce7e
+  intact: exit=0 changed=False journal_bytes=32969->32969 final_event=4
+  crc_flip: exit=-6 changed=False journal_bytes=32969->32969 final_event=4
+  torn_63: exit=-6 changed=True journal_bytes=32968->32969 final_event=8
+  length_65: exit=-6 changed=True journal_bytes=32969->32969 final_event=8
+  start_stale_crc: exit=-6 changed=False journal_bytes=32969->32969 final_event=4
+  start_valid_crc: exit=0 changed=False journal_bytes=32969->32969 final_event=4
+  reported_writes=2563 raw_syscw=2692 less_one_stdout=2691 extra_wchar_bytes=8388608
+FastChat 47fe8a6f9401d4b2c82996c5627d104602c0c038
+  intact: exit=0 changed=False journal_bytes=33033->33033 final_event=4
+  crc_flip: exit=-6 changed=False journal_bytes=33033->33033 final_event=4
+  torn_63: exit=-6 changed=True journal_bytes=33032->33033 final_event=8
+  length_65: exit=-6 changed=True journal_bytes=33033->33033 final_event=8
+  start_stale_crc: exit=-6 changed=False journal_bytes=33033->33033 final_event=4
+  start_valid_crc: exit=0 changed=False journal_bytes=33033->33033 final_event=4
+  reported_writes=2564 raw_syscw=2565 less_one_stdout=2564 extra_wchar_bytes=0
+  allocation_bytes=8388608
+  allocation_calls=128
+  fallback_reserve_bytes=0
+  fallback_reserve_writes=0
