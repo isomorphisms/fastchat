@@ -1,5 +1,7 @@
 name: FastChat Icky core
 on:
+  push:
+    branches: [sun/disk-first-icky-c-lua]
   pull_request:
   workflow_dispatch:
 permissions:
