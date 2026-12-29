@@ -1,0 +1,11 @@
+event	1	1	1	
+event	1	1	2	chunk-0
+event	2	2	1	
+event	2	2	2	chunk-0
+event	1	1	2	chunk-1
+event	2	2	2	chunk-1
+event	1	1	2	chunk-2
+event	2	2	2	chunk-2
+event	1	1	3	[DONE]
+event	2	2	3	[DONE]
+metrics	connections=1	pauses=0	peak_queue=17	http=30	handshake_us=6803	first_byte_us=7320	first_event_ms=8.220	wall_ms=100.403	peak_rss_kib=9464	active_rss_kib=9332	idle_rss_kib=9640	cpu_us=6007

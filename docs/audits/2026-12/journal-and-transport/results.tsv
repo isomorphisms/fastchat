@@ -1,0 +1,16 @@
+2	original	ACCEPTED
+2	omit_all_request_1_chunks	ACCEPTED
+2	swap_request_2_chunk_order	ACCEPTED
+2	change_request_2_text	ACCEPTED
+2	missing_second_chunk_control	REJECTED
+2	original	ACCEPTED
+2	late_old_attempt_data	ACCEPTED
+2	wrong_terminal_attempt_control	REJECTED
+3	original	ACCEPTED
+3	omit_all_request_1_chunks	ACCEPTED
+3	swap_request_2_chunk_order	ACCEPTED
+3	change_request_2_text	ACCEPTED
+3	missing_second_chunk_control	REJECTED
+3	original	ACCEPTED
+3	late_old_attempt_data	ACCEPTED
+3	wrong_terminal_attempt_control	REJECTED

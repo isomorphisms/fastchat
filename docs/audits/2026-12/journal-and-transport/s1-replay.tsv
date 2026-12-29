@@ -1,0 +1,10 @@
+case	contract	actual	status	journal
+ordinary	accept	accept	ok	submit start prefix complete
+missing_start	reject	reject	ok	submit prefix complete
+cancel_then_start	accept	accept	ok	submit cancel start prefix complete
+cancel_no_start	reject	accept	mismatch	submit cancel prefix complete
+cancel_two_starts	reject	accept	mismatch	submit cancel start start prefix complete
+cancel_after_start	accept	accept	ok	submit start cancel prefix complete
+cancel_extra_start	reject	accept	mismatch	submit start cancel start prefix complete
+duplicate_start	reject	reject	ok	submit start start prefix complete
+duplicate_completion	reject	reject	ok	submit start prefix complete complete
