@@ -23,9 +23,12 @@ int main(int argc, char **argv) {
   if (curl_global_init(CURL_GLOBAL_DEFAULT)) return 2;
   fc_transport *t = fc_open(argv[1], argv[2], atoi(argv[3]));
   if (!t) { fprintf(stderr, "BLOCKED selected protocol/authority unavailable\n"); return 2; }
-  const char *payload = "{\"prompt\":\"fixture\"}";
-  if (fc_submit(t, 1, 1, argv[4], payload, strlen(payload)) ||
-      fc_submit(t, 2, 2, argv[5], payload, strlen(payload))) return 2;
+  const char *bodies[] = {
+    "{\"prompt\":\"alpha\",\"attempt\":1}", "{\"prompt\":\"beta\",\"attempt\":2}",
+    "{\"prompt\":\"alpha\",\"attempt\":3}", "{\"prompt\":\"beta\",\"attempt\":4}"
+  };
+  if (fc_submit(t, 1, 1, argv[4], bodies[0], strlen(bodies[0])) ||
+      fc_submit(t, 2, 2, argv[5], bodies[1], strlen(bodies[1]))) return 2;
   int slow = !strcmp(argv[6], "slow"), cancelled = 0, finished = 0, retried = 0;
   double start = milliseconds(), first = 0, cancel_at = 0;
   int started = 0; long active_rss = -1;
@@ -59,8 +62,8 @@ int main(int argc, char **argv) {
         if (event.kind == FC_CANCELLED) printf("cancel_latency_ms\t%.3f\n", milliseconds() - cancel_at);
       }
       if (finished == 2 && !strcmp(argv[6], "retry") && !retried) {
-        if (fc_submit(t, 1, 3, "/stream", payload, strlen(payload)) ||
-            fc_submit(t, 2, 4, "/stream", payload, strlen(payload))) return 3;
+        if (fc_submit(t, 1, 3, "/stream", bodies[2], strlen(bodies[2])) ||
+            fc_submit(t, 2, 4, "/stream", bodies[3], strlen(bodies[3]))) return 3;
         finished = 0; retried = 1;
       }
       if (slow) { struct timespec delay = {0, 1000000}; nanosleep(&delay, NULL); }
