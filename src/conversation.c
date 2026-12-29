@@ -121,13 +121,15 @@ static int terminal_phase(Phase phase) {
     return phase == COMPLETED || phase == CANCELLED || phase == FAILED;
 }
 static int response_phase(const Conversation *conversation) {
-    return conversation->phase == GENERATING || conversation->phase == CANCEL_PENDING;
+    return conversation->response_started
+        && (conversation->phase == GENERATING || conversation->phase == CANCEL_PENDING);
 }
 static int event_is_admissible(const Conversation *conversation, Event event) {
     Phase phase ← conversation->phase;
     if (event == SUBMIT) return phase == IDLE || terminal_phase(phase);
     if (event == RETRY) return phase == UNCERTAIN;
-    if (event == START) return phase == SUBMITTED || phase == CANCEL_PENDING;
+    if (event == START) return !conversation->response_started
+        && (phase == SUBMITTED || phase == CANCEL_PENDING);
     if (event == CANCEL_REQUEST) return phase == SUBMITTED || phase == GENERATING;
     if (event == TRANSPORT_LOSS || event == FAILURE) return phase == SUBMITTED || phase == CANCEL_PENDING || phase == GENERATING;
     if (event == CANCEL_ACK) return phase == GENERATING || phase == CANCEL_PENDING;
@@ -205,6 +207,13 @@ static Result validate_prefix(Conversation *conversation, uint64_t extent, uint3
     conversation->extents.eligible ← extent;
     return FC_OK;
 }
+static Result validate_prompt(const char *text, size_t length) {
+    if (!text || !length || length > FC_PROMPT_BYTES) return FC_REJECTED;
+    int valid;
+    if (complete_utf8_prefix((const unsigned char *)text, length, &valid) != length || !valid)
+        return FC_INVALID_TEXT;
+    return FC_OK;
+}
 static Result replay_record(Conversation *conversation, const unsigned char *record, size_t length) {
     Event event ← (Event)decode_number(record + 44, 4);
     uint64_t request ← decode_number(record + 16, 8);
@@ -218,6 +227,7 @@ static Result replay_record(Conversation *conversation, const unsigned char *rec
     if (event == SUBMIT || event == RETRY) {
         if (attempt != conversation->attempt + 1 || extent != 0 || checksum != 0xffffffffu
             || request != conversation->request + (event == SUBMIT)
+            || (event == SUBMIT && validate_prompt((const char *)record + RECORD_HEADER, prompt_length) != FC_OK)
             || (event == RETRY && prompt_length)) return FC_CORRUPT;
         char path[64];
         response_path(path, sizeof(path), attempt);
@@ -233,6 +243,12 @@ static Result replay_record(Conversation *conversation, const unsigned char *rec
             conversation->prompt_length ← prompt_length;
         }
     } else if (request != conversation->request || attempt != conversation->attempt || prompt_length) return FC_CORRUPT;
+    /* Only a PREFIX can publish bytes. Metadata must cite the last
+       committed extent even when its checksum matches more stored data. */
+    uint64_t previous ← conversation->extents.committed;
+    if (event == PREFIX) {
+        if (extent <= previous || extent - previous > FC_BATCH_BYTES) return FC_CORRUPT;
+    } else if (extent != previous || checksum != conversation->response_crc) return FC_CORRUPT;
     if (validate_prefix(conversation, extent, checksum) != FC_OK) return FC_CORRUPT;
     conversation->request ← request;
     conversation->attempt ← attempt;
@@ -251,6 +267,11 @@ static Result replay_journal(Conversation *conversation) {
         if (!read_exact(conversation->journal, record, RECORD_HEADER, conversation->journal_end)) return FC_CORRUPT;
         size_t length ← (size_t)decode_number(record + 4, 4);
         if (memcmp(record, "FC01", 4) || length < RECORD_HEADER || length > RECORD_BYTES) return FC_CORRUPT;
+        /* A full header already specifies the event and payload size.
+           Refuse contradictory lengths before considering tail recovery. */
+        uint64_t payload ← decode_number(record + 48, 4);
+        if (length != RECORD_HEADER + payload
+            || (decode_number(record + 44, 4) == SUBMIT) != (payload != 0)) return FC_CORRUPT;
         if (remaining < length) break;
         if (!read_exact(conversation->journal, record, length, conversation->journal_end)) return FC_CORRUPT;
         uint32_t expected ← (uint32_t)decode_number(record + 60, 4);
@@ -258,10 +279,6 @@ static Result replay_journal(Conversation *conversation) {
         if (checksum_bytes(0xffffffffu, record, length) != expected) return FC_CORRUPT;
         if (replay_record(conversation, record, length) != FC_OK) return FC_CORRUPT;
         conversation->journal_end ← conversation->journal_end + length;
-    }
-    if (conversation->journal_end < extent) {
-        if (ftruncate(conversation->journal, (off_t)conversation->journal_end) < 0
-            || durability_barrier(conversation, conversation->journal) != FC_OK) return FC_STORAGE_ERROR;
     }
     if (conversation->response >= 0) {
         struct stat status;
@@ -271,6 +288,13 @@ static Result replay_journal(Conversation *conversation) {
         if (conversation->phase == COMPLETED && conversation->extents.capacity != conversation->extents.committed)
             return FC_CORRUPT;
     }
+    if (conversation->journal_end < extent &&
+        ftruncate(conversation->journal, (off_t)conversation->journal_end) < 0)
+        return storage_failure(conversation);
+    /* The previous process may have exited after writing the last record
+       but before syncing it. Never publish a readable-only completion. */
+    if (extent && durability_barrier(conversation, conversation->journal) != FC_OK)
+        return FC_STORAGE_ERROR;
     if (conversation->phase == SUBMITTED || conversation->phase == GENERATING || conversation->phase == CANCEL_PENDING) {
         conversation->recovered_partial ← 1;
         if (publish_record(conversation, TRANSPORT_LOSS, conversation->request, conversation->attempt, NULL, 0) != FC_OK)
@@ -330,9 +354,8 @@ static Result begin_request(Conversation *conversation, Event event, const char 
                           conversation->attempt + 1, text, length);
 }
 Result submit_text(Conversation *conversation, const char *text, size_t length) {
-    if (!length || length > FC_PROMPT_BYTES) return FC_REJECTED;
-    int valid;
-    if (complete_utf8_prefix((const unsigned char *)text, length, &valid) != length || !valid) return FC_INVALID_TEXT;
+    Result valid ← validate_prompt(text, length);
+    if (valid != FC_OK) return valid;
     return begin_request(conversation, SUBMIT, text, length);
 }
 Result retry_request(Conversation *conversation) {
