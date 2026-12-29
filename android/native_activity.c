@@ -221,6 +221,7 @@ static void present_stored_response(Presentation *presentation) {
     ComposerAction action ← POLICY_WAIT;
     if (policy_composer_action(presentation->conversation.phase, presentation->running, &action) != FC_OK)
         action ← POLICY_WAIT;
+    if (presentation->failure) action ← POLICY_WAIT;
     if (action == POLICY_RETRY && !presentation->message[0])
         draw_label(environment, canvas, paint, "Retry original. Draft stays here.", 16*density, bottom - 86*density, 13*density);
     draw_label(environment, canvas, paint, action == POLICY_CANCEL ? "Cancel" : action == POLICY_RETRY ? "Retry"
@@ -329,6 +330,7 @@ static void send_or_cancel(Presentation *presentation) {
     }
     /* A tap begun on Cancel cannot retry or send after a terminal arrives. */
     if (action != presentation->posted_action || action != presentation->pressed_action) return;
+    uint64_t pressed_ns ← monotonic_ns();
     if (action == POLICY_CANCEL) {
         if (admit_event(&presentation->conversation, presentation->conversation.request,
                          presentation->conversation.attempt, CANCEL_REQUEST) == FC_OK) presentation->cancel ← 1;
@@ -340,7 +342,7 @@ static void send_or_cancel(Presentation *presentation) {
         presentation->fixture_step ← 0;
         presentation->wire_offset ← 0;
         presentation->page_count ← 0;
-        presentation->began_ns ← monotonic_ns();
+        presentation->began_ns ← pressed_ns;
         presentation->generation_cpu_ns ← process_cpu_ns();
         if (policy_fixture_scenario(presentation->conversation.prompt, presentation->conversation.prompt_length,
                 action == POLICY_RETRY, &presentation->fixture_scenario) != FC_OK) {

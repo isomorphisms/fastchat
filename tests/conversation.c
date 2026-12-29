@@ -234,7 +234,11 @@ static void replay_contract_cases(void) {
         assert(ftruncate(fd, (off_t)size) == 0 && fsync(fd) == 0);
         conversation_close(&conversation);
         assert(conversation_open(&conversation, path) == (change ? FC_CORRUPT : FC_OK));
-        if (!change) {
+        if (change) {
+            assert(conversation.poisoned && conversation.phase == FAILED);
+            assert(!conversation.prompt_length && !conversation.extents.eligible);
+            assert(submit_text(&conversation, "new", 3) == FC_STORAGE_ERROR);
+        } else {
             assert(conversation.phase == COMPLETED && conversation.measurements.barrier_count >= 2);
             expect_bytes(&conversation, (const unsigned char *)"abcd", 4);
         }
