@@ -30,6 +30,7 @@ typedef struct {
     Conversation conversation;
     FixtureTransport transport;
     int timer, running, cancel, failure;
+    ComposerAction posted_action, pressed_action;
     FixtureScenario fixture_scenario;
     unsigned fixture_step;
     size_t wire_offset, page_count;
@@ -212,16 +213,23 @@ static void present_stored_response(Presentation *presentation) {
     } else {
         presentation->next_viewport ← presentation->viewport;
         draw_label(environment, canvas, paint, presentation->conversation.phase == UNCERTAIN
-            ? "Remote outcome unknown. Send retries this request."
+            ? "Delivery uncertain."
             : "The deterministic fixture is ready.", 16*density, y, 15*density);
     }
     if (presentation->message[0]) draw_label(environment, canvas, paint, presentation->message,
         16*density, bottom - 86*density, 13*density);
-    draw_label(environment, canvas, paint, presentation->running ? "Cancel" : "Send",
+    ComposerAction action ← POLICY_WAIT;
+    if (policy_composer_action(presentation->conversation.phase, presentation->running, &action) != FC_OK)
+        action ← POLICY_WAIT;
+    if (action == POLICY_RETRY && !presentation->message[0])
+        draw_label(environment, canvas, paint, "Retry original. Draft stays here.", 16*density, bottom - 86*density, 13*density);
+    draw_label(environment, canvas, paint, action == POLICY_CANCEL ? "Cancel" : action == POLICY_RETRY ? "Retry"
+               : action == POLICY_SUBMIT ? "Send" : "Wait",
                presentation->width - 88*density, bottom - 26*density, 19*density);
     (*environment)->CallVoidMethod(environment, surface,
         method(environment, surface, "unlockCanvasAndPost", "(Landroid/graphics/Canvas;)V"), canvas);
     int posted ← !clear_java_failure(presentation, environment);
+    presentation->posted_action ← posted ? action : POLICY_WAIT;
     /* Posting a buffer is an observable proxy, not a physical visible frame. */
     if (posted && posted_text && !presentation->first_posted_ns) {
         presentation->first_posted_ns ← monotonic_ns();
@@ -319,6 +327,8 @@ static void send_or_cancel(Presentation *presentation) {
         report_problem(presentation, "Policy unavailable: submission disabled");
         return;
     }
+    /* A tap begun on Cancel cannot retry or send after a terminal arrives. */
+    if (action != presentation->posted_action || action != presentation->pressed_action) return;
     if (action == POLICY_CANCEL) {
         if (admit_event(&presentation->conversation, presentation->conversation.request,
                          presentation->conversation.attempt, CANCEL_REQUEST) == FC_OK) presentation->cancel ← 1;
@@ -354,12 +364,26 @@ static int on_input(int descriptor, int events, void *context) {
     while (AInputQueue_getEvent(presentation->input, &event) >= 0) {
         if (AInputQueue_preDispatchEvent(presentation->input, event)) continue;
         int handled ← 0;
+        if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_MOTION) {
+            int motion ← AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK;
+            if (motion == AMOTION_EVENT_ACTION_DOWN || motion == AMOTION_EVENT_ACTION_CANCEL) {
+                presentation->pressed_action ← POLICY_WAIT;
+                int bottom ← presentation->content_bottom > 0 ? presentation->content_bottom : presentation->height;
+                if (motion == AMOTION_EVENT_ACTION_DOWN &&
+                    AMotionEvent_getY(event, 0) > bottom - 72*presentation->density &&
+                    AMotionEvent_getX(event, 0) > presentation->width - 104*presentation->density) {
+                    presentation->pressed_action ← presentation->posted_action;
+                    handled ← 1;
+                }
+            }
+        }
         if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_MOTION &&
             (AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK) == AMOTION_EVENT_ACTION_UP) {
             float x ← AMotionEvent_getX(event, 0), y ← AMotionEvent_getY(event, 0);
             int bottom ← presentation->content_bottom > 0 ? presentation->content_bottom : presentation->height;
             if (y > bottom - 72*presentation->density && x > presentation->width - 104*presentation->density) {
                 send_or_cancel(presentation); handled ← 1;
+                presentation->pressed_action ← POLICY_WAIT;
             } else if (y < 96*presentation->density) {
                 if (x < presentation->width÷3) {
                     if (presentation->page_count) {
