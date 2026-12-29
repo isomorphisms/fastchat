@@ -5,12 +5,12 @@ runs:
   steps:
     # Reuse only the already qualified executable. All callers check its digest
     # before executing it. A fresh checkout can always rebuild it without a cache.
-    - name: Restore qualified Grease for this implementation and test revision
+    - name: Restore qualified Grease for the pinned implementation
       id: engine
-      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
       with:
         path: grease/_bin/cxx-asan/ysh
-        key: fastchat-grease-linux-x64-5651cf97-fb66c0c3-7e31cd05b7a9d8fb2a4a9e003a7f3fcb0159138506d17f0fb28da8cbe22aa85c
+        key: fastchat-grease-linux-x64-5651cf97-cpp-spec-7e31cd05b7a9d8fb2a4a9e003a7f3fcb0159138506d17f0fb28da8cbe22aa85c
 
     - name: Pin the Grease source manifest
       if: steps.engine.outputs.cache-hit != 'true'
@@ -30,23 +30,6 @@ runs:
         path: grease-source
         persist-credentials: false
 
-    # The implementation embeds its source commit. Import just the upstream
-    # readiness handshake for the two signal tests. Keep the original expected
-    # outcomes, failure counts, compiler inputs and executable digest.
-    - name: Pin synchronized USR1 and INT fixtures
-      if: steps.engine.outputs.cache-hit != 'true'
-      uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-      with:
-        repository: dilapidated-shed/oils
-        ref: fb66c0c36b5a3ef18d2c158cff3830f4c024995f
-        path: grease-fixtures
-        persist-credentials: false
-        sparse-checkout-cone-mode: false
-        sparse-checkout: |
-          /spec/testdata/builtin-trap-int.sh
-          /spec/testdata/builtin-trap-usr1.sh
-          /spec/testdata/builtin-trap-signal.sh
-
     - name: Verify immutable source chain before running third-party code
       if: steps.engine.outputs.cache-hit != 'true'
       shell: bash
@@ -57,8 +40,7 @@ runs:
         test "$(git -C grease-source rev-parse HEAD)" = 5651cf97a1b5042f24f14112a7ade9a1518eb0bc
         test "$(uname -s)" = Linux
         test "$(uname -m)" = x86_64
-        test "$(git -C grease-fixtures rev-parse HEAD)" = fb66c0c36b5a3ef18d2c158cff3830f4c024995f
-        cp grease-fixtures/spec/testdata/builtin-trap-{int,usr1,signal}.sh grease-source/spec/testdata/
+        git -C grease-source diff --exit-code HEAD --
         podman --version
 
     - name: Build and validate exact Grease/Oils cpp-spec runtime
@@ -73,6 +55,8 @@ runs:
         soil/github-actions.sh run-job cpp-spec podman
         test "$(cat _tmp/soil/commit-hash.txt)" = 5651cf97a1b5042f24f14112a7ade9a1518eb0bc
         soil/host-shim.sh did-all-succeed cpp-spec
+        # Oils embeds <unknown> for a modified checkout, including changed tests.
+        test "$(cat _build/git-commit.txt)" = 5651cf97a1b5042f24f14112a7ade9a1518eb0bc
         test -f _bin/cxx-asan/ysh
 
     - name: Publish checked runtime to established FastChat local path
@@ -87,4 +71,12 @@ runs:
     - name: Verify the installed binary on both cache hits and fresh builds
       shell: bash
       run: |
+        sha256sum grease/_bin/cxx-asan/ysh
         echo '7e31cd05b7a9d8fb2a4a9e003a7f3fcb0159138506d17f0fb28da8cbe22aa85c  grease/_bin/cxx-asan/ysh' | sha256sum -c -
+
+    - name: Share the verified executable with the other FastChat jobs
+      if: steps.engine.outputs.cache-hit != 'true' && steps.engine.outputs.cache-primary-key != ''
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+      with:
+        path: grease/_bin/cxx-asan/ysh
+        key: ${{ steps.engine.outputs.cache-primary-key }}
