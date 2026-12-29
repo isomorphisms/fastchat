@@ -75,11 +75,12 @@ class Fixture(QuicConnectionProtocol):
 
     async def respond(self, stream):
         headers, body = self.requests[stream]
-        match = re.fullmatch(rb'\{"prompt":"(alpha|beta|first|second|live loss)","attempt":([1-4])\}', body)
+        match = re.fullmatch(rb'\{"prompt":"(alpha|beta|first|second|live loss)","attempt":([1-4])(?:,"trial":(3[0-3][0-5]))?\}', body)
         if headers[b':method'] != b'POST' or headers.get(b'content-type') != b'application/json' or not match:
             self.http.send_headers(stream, [(b':status', b'400')], end_stream=True)
             self.transmit()
             return
+        prefix = match[3] + b':' if match[3] else b''
         path = headers[b':path']
         print(f"request\t{self.identity}\t{stream}\t{path.decode()}\tPOST\t{body.decode()}", flush=True)
         if path == b'/late':
@@ -93,7 +94,7 @@ class Fixture(QuicConnectionProtocol):
             return
         if path in (b'/close', b'/blackhole', b'/peer'):
             data = b':'.join((match[1], match[2], b'0')) if path == b'/peer' else b'partial'
-            self.http.send_data(stream, b'data: ' + data + b'\n\n', end_stream=False)
+            self.http.send_data(stream, b'data: ' + prefix + data + b'\n\n', end_stream=False)
             self.transmit()
             if match[1] != b'live loss':
                 self.loss_routes.add(path)
@@ -112,7 +113,7 @@ class Fixture(QuicConnectionProtocol):
             self.transmit()
             return
         for number in range(400 if path == b'/large' else 3):
-            tag = b':'.join((match[1], match[2], str(number).encode()))
+            tag = prefix + b':'.join((match[1], match[2], str(number).encode()))
             record = (b'data: ' + (tag + b':').ljust(1000, b'x') + b'\n\n') if path == b'/large' else b'data: ' + tag + b'\r\n\r\n'
             self.http.send_data(stream, record[:3], end_stream=False)
             self.http.send_data(stream, record[3:], end_stream=False)

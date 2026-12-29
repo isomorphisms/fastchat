@@ -35,7 +35,7 @@ function lines(text) { return text.split('\n').filter(Boolean).map(line => line.
 
 // A fresh fixture process owns each case. Its complete log is checked after
 // closing both children. Header-only, malformed and extra requests all count.
-function checkWire(name, protocol, text) {
+function checkWire(name, protocol, text, trial) {
   const log = lines(text);
   const rows = kind => log.filter(r => r[0] === kind);
   const sessions = rows('session');
@@ -60,7 +60,7 @@ function checkWire(name, protocol, text) {
     const attempt = JSON.parse(row[5]).attempt;
     assert.ok(Number.isSafeInteger(attempt) && attempt >= 1 && attempt <= expected.length, 'wire attempt');
     const [prompt,route,session] = expected[attempt-1];
-    assert.deepEqual([row[1], ...row.slice(3)], [ids[session],route,'POST',JSON.stringify({prompt,attempt})],
+    assert.deepEqual([row[1], ...row.slice(3)], [ids[session],route,'POST',JSON.stringify({prompt,attempt,trial})],
                      'server route, session and exact body for attempt ' + attempt);
     order.push(attempt);
   }
@@ -94,7 +94,7 @@ function fields(parts, required) {
   }
   return result;
 }
-function checkProbe(name, protocol, text) {
+function checkProbe(name, protocol, text, trial) {
   const expected = submissions(name);
   const mode = cases[name][2];
   const rows = lines(text);
@@ -106,6 +106,7 @@ function checkProbe(name, protocol, text) {
   assert.equal(totals.length, 1, 'one summary');
   const m = fields(totals[0].slice(1),
     'connections pauses peak_queue http wall_ms ru_maxrss_kib active_rss_kib idle_rss_kib cpu_us steps post_event_steps post_event_us pace_us log_us initial_socket_fds active_socket_fds idle_socket_fds');
+  if (trial !== undefined) assert.equal(m.trial,trial,'summary trial identity');
   assert.equal(m.http, version, 'negotiated protocol');
   assert.ok(m.peak_queue > 0 && m.peak_queue <= 65536, 'bounded application buffering');
   assert.equal(m.connections, mode === 'retry' ? 2 : 1, 'connection count');
@@ -134,14 +135,16 @@ function checkProbe(name, protocol, text) {
     const partial = ['/incomplete','/close','/blackhole'].includes(path);
     const count = large ? 400 : path === '/reset' ? 0 : partial || path === '/peer' || terminal === '4' ? 1 : 3;
     const payloads = Array.from({length:count}, (_,i) => {
-      const tag = prompt + ':' + a + ':' + i;
-      return large ? (tag + ':').padEnd(1000,'x') : partial ? 'partial' : tag;
+      const prefix = trial === undefined ? '' : trial + ':';
+      const tag = prefix + prompt + ':' + a + ':' + i;
+      return large ? (tag + ':').padEnd(1000,'x') : partial ? prefix + 'partial' : tag;
     });
     assert.deepEqual(chunks, payloads, 'ordered data for attempt ' + a);
     const timeRows = timings.filter(r => r[2] === a);
     assert.equal(timeRows.length, 1, 'one timing per attempt');
     const t = fields(timeRows[0].slice(3),
       'submit_us header_us start_us text_us cancel_us terminal_us engine connection new_connections handshake_us transfer_start_us http');
+    if (trial !== undefined) assert.equal(t.trial,trial,'timing trial identity');
     assert.equal(t.http,version,'protocol per attempt');
     assert.ok(t.transfer_start_us > 0, 'per-handle first byte');
     assert.ok(t.engine > 0 && t.connection >= 0 && [0,1].includes(t.new_connections), 'connection identity');
@@ -160,6 +163,9 @@ function checkProbe(name, protocol, text) {
   assert.equal(times.reduce((v,t)=>v+t.new_connections,0),m.connections,'connection accounting');
   if (times.length > 1) assert.equal(connection(times[0]),connection(times[1]),'shared connection');
   if (times.length === 4) {
+    const secondWave = events.findIndex(row=>Number(row[2])>2);
+    assert.ok(secondWave>0 && events.slice(secondWave).every(row=>Number(row[2])>2),
+      'second wave before both first terminals');
     assert.equal(connection(times[2]),connection(times[3]),'second connection');
     assert.equal(connection(times[0]) === connection(times[2]), mode === 'warm','connection reuse');
     assert.ok(Math.max(times[0].terminal_us,times[1].terminal_us) <=

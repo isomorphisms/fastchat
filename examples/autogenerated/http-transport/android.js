@@ -6,7 +6,7 @@ const {execFileSync} = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const {capture,digest,withCertificate} = require('./qualify.js');
-const {grade,serve,pairs,workloads} = require('./compare.js');
+const {grade,serve,pairs,workloads,trialId} = require('./compare.js');
 const {cases} = require('./observations.js');
 
 // API 30's ARMv7 bridge returns EFAULT for the probe's fork(). Dispatch
@@ -23,7 +23,7 @@ async function trials(directory,identity,record,executable,trust) {
     for (const name of workloads) {
       for (const protocol of order) {
         const key = [pair,protocol,name].join('\t');
-        const args = ['-e','shell','-T',executable,'https://10.0.2.2:9443',trust,protocol,...cases[name]];
+        const args = ['-e','shell','-T',executable,'https://10.0.2.2:9443',trust,protocol,...cases[name],String(trialId(pair,protocol,name))];
         fs.appendFileSync(log,'trial\t'+key+'\n');
         const client = capture('adb',args);
         const timer = setTimeout(()=>client.child.kill('SIGKILL'),60000);

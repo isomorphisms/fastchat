@@ -42,13 +42,20 @@ static int socket_fds(void) {
   return count;
 }
 
+/* One child process runs exactly one case. Zero denotes the unpaired suite.
+ * Both protocols carry a three-digit identity with equal wire overhead. */
+static int trial_id;
+
 static int submit_wave(fc_transport *t, int wave, int width, int fresh_requests,
                        const char *first, const char *second) {
   for (int request = 1; request <= width; ++request) {
     int attempt = request + 2 * wave;
     char payload[96];
-    int length = snprintf(payload, sizeof(payload), "{\"prompt\":\"%s\",\"attempt\":%d}",
-                          request == 1 ? "alpha" : "beta", attempt);
+    const char *prompt = request == 1 ? "alpha" : "beta";
+    int length = trial_id
+      ? snprintf(payload, sizeof(payload), "{\"prompt\":\"%s\",\"attempt\":%d,\"trial\":%d}",
+                 prompt, attempt, trial_id)
+      : snprintf(payload, sizeof(payload), "{\"prompt\":\"%s\",\"attempt\":%d}", prompt, attempt);
     if (length < 0 || (size_t)length >= sizeof(payload) ||
         fc_submit(t, fresh_requests ? attempt : request, attempt,
                   request == 1 ? first : second, payload, (size_t)length))
@@ -82,13 +89,13 @@ static int print_timing(fc_transport *t, const fc_event *event, int64_t origin) 
   if (fc_terminal_timing(t, event, &m)) return -1;
   printf("timing\t%llu\t%llu\tsubmit_us=%lld\theader_us=%lld\tstart_us=%lld"
          "\ttext_us=%lld\tcancel_us=%lld\tterminal_us=%lld\tengine=%llu\tconnection=%lld"
-         "\tnew_connections=%ld\thandshake_us=%lld\ttransfer_start_us=%lld\thttp=%ld\n",
+         "\tnew_connections=%ld\thandshake_us=%lld\ttransfer_start_us=%lld\thttp=%ld\ttrial=%d\n",
          (unsigned long long)m.request, (unsigned long long)m.attempt,
          relative_us(m.submit_us, origin), relative_us(m.header_us, origin),
          relative_us(m.start_us, origin), relative_us(m.text_us, origin),
          relative_us(m.cancel_us, origin), relative_us(m.terminal_us, origin),
          (unsigned long long)m.engine, (long long)m.connection, m.new_connections,
-         (long long)m.handshake_us, (long long)m.transfer_start_us, m.http);
+         (long long)m.handshake_us, (long long)m.transfer_start_us, m.http, trial_id);
   if (event->kind == FC_CANCELLED)
     printf("cancel_latency_ms\t%.3f\n", (m.terminal_us - m.cancel_us) ÷ 1000.0);
   return 0;
@@ -172,13 +179,13 @@ static int run_case(fc_transport *t, const char *first, const char *second, cons
   printf("metrics\tconnections=%llu\tpauses=%llu\tpeak_queue=%llu\thttp=%ld"
          "\twall_ms=%.3f\tru_maxrss_kib=%ld\tactive_rss_kib=%ld\tidle_rss_kib=%ld"
          "\tcpu_us=%lld\tsteps=%lld\tpost_event_steps=%lld\tpost_event_us=%lld"
-         "\tpace_us=%lld\tlog_us=%lld\tinitial_socket_fds=%d\tactive_socket_fds=%d\tidle_socket_fds=%d\n",
+         "\tpace_us=%lld\tlog_us=%lld\tinitial_socket_fds=%d\tactive_socket_fds=%d\tidle_socket_fds=%d\ttrial=%d\n",
          (unsigned long long)metrics.new_connections, (unsigned long long)metrics.pauses,
          (unsigned long long)metrics.peak_queued_bytes, metrics.negotiated_http,
          elapsed_us ÷ 1000.0, usage.ru_maxrss, active_rss, idle_rss,
          (long long)cpu_us, (long long)steps, (long long)post_event_steps,
          (long long)post_event_us, (long long)pace_us, (long long)log_us,
-         initial_sockets, active_sockets, idle_sockets);
+         initial_sockets, active_sockets, idle_sockets, trial_id);
   if (fflush(stdout) || ferror(stdout)) return 3;
   return finished == width && !bad_terminal ? 0 : 4;
 }
@@ -186,9 +193,9 @@ static int run_case(fc_transport *t, const char *first, const char *second, cons
 /* Both fixture servers share the certificate and port, over TCP and UDP.
  * Re-exec this very probe for every trial, before the parent initializes curl.
  * Each child starts with fresh process accounting, caches and connections. */
-static int trial(char **argv, char *protocol, char *path, char *mode) {
+static int trial(char **argv, char *protocol, char *path, char *mode, char *identity) {
   char *peer = !strcmp(mode, "retry") ? "/peer" : "/stream";
-  char *args[] = {argv[0], argv[1], argv[2], protocol, path, peer, mode, NULL};
+  char *args[] = {argv[0], argv[1], argv[2], protocol, path, peer, mode, identity, NULL};
   pid_t child = fork();
   if (child < 0) { perror("fork"); return 125; }
   if (!child) {
@@ -224,7 +231,8 @@ static int paired(char **argv) {
         char protocol[] = {orders[pair][arm], '\0'};
         printf("trial\t%zu\t%s\t%s\n", pair, protocol, cases[i].name);
         if (fflush(stdout) || ferror(stdout)) return 3;
-        int code = trial(argv, protocol, cases[i].path, cases[i].mode);
+        char identity[] = {protocol[0], (char)('0' + pair), (char)('0' + i), '\0'};
+        int code = trial(argv, protocol, cases[i].path, cases[i].mode, identity);
         printf("exit\t%d\n", code);
         if (fflush(stdout) || ferror(stdout)) return 3;
         if (code) failed = 1;
@@ -236,8 +244,13 @@ static int paired(char **argv) {
 
 int main(int argc, char **argv) {
   if (argc == 4 && !strcmp(argv[3], "paired")) return paired(argv);
-  if (argc != 7) {
-    fprintf(stderr, "usage: probe origin ca paired | probe origin ca protocol path1 path2 mode\n");
+  if (argc == 8) {
+    const char *id = argv[7];
+    if (strlen(id) != 3 || id[0] != argv[3][0] || !strchr("23", id[0]) ||
+        id[1] < '0' || id[1] > '3' || id[2] < '0' || id[2] > '5') return 2;
+    trial_id = atoi(id);
+  } else if (argc != 7) {
+    fprintf(stderr, "usage: probe origin ca paired | probe origin ca protocol path1 path2 mode [trial]\n");
     return 2;
   }
   int initial_sockets = socket_fds();

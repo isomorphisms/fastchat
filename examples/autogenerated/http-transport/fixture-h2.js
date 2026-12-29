@@ -19,10 +19,11 @@ server.on('stream', (stream, headers) => {
   let body = '';
   stream.on('data', bytes => { body += bytes; if (body.length > 65536) stream.close(http2.constants.NGHTTP2_CANCEL); });
   stream.on('end', async () => {
-    if (headers[':method'] !== 'POST' || headers['content-type'] !== 'application/json' || !/^\{"prompt":"(alpha|beta|first|second|live loss)","attempt":[1-4]\}$/.test(body)) {
+    if (headers[':method'] !== 'POST' || headers['content-type'] !== 'application/json' || !/^\{"prompt":"(alpha|beta|first|second|live loss)","attempt":[1-4](?:,"trial":2[0-3][0-5])?\}$/.test(body)) {
       stream.respond({':status': 400}); stream.end(); return;
     }
-    const {prompt, attempt} = JSON.parse(body);
+    const {prompt, attempt, trial} = JSON.parse(body);
+    const prefix = trial === undefined ? '' : trial + ':';
     console.log('request\t' + wire + '\tPOST\t' + body);
     if (path === '/late') await new Promise(resolve => setTimeout(resolve, 250));
     stream.respond({':status': 200, 'content-type': 'text/event-stream'});
@@ -30,7 +31,7 @@ server.on('stream', (stream, headers) => {
     if (path === '/reset') { await wait(30); stream.close(http2.constants.NGHTTP2_INTERNAL_ERROR); return; }
     if (path === '/close' || path === '/peer') {
       const session = stream.session;
-      stream.write(path === '/close' ? 'data: partial\n\n' : 'data: ' + prompt + ':' + attempt + ':0\n\n');
+      stream.write('data: ' + prefix + (path === '/close' ? 'partial' : prompt + ':' + attempt + ':0') + '\n\n');
       // The typed loss has one active request. In the two-request experiment
       // do not let a timer on the first POST race the second submission.
       if (prompt !== 'live loss') {
@@ -46,7 +47,7 @@ server.on('stream', (stream, headers) => {
     if (path === '/incomplete') { stream.end('data: partial\n\n'); return; }
     const count = path === '/large' ? 400 : 3;
     for (let i = 0; i < count && !stream.destroyed && !stream.closed; i++) {
-      const tag = [prompt, attempt, i].join(':');
+      const tag = prefix + [prompt, attempt, i].join(':');
       const record = 'data: ' + (path === '/large' ? (tag + ':').padEnd(1000, 'x') + '\n\n' : tag + '\r\n\r\n');
       // Split SSE lines and CRLF across application writes, with deterministic data.
       if (!stream.write(record.slice(0, 3))) await new Promise(resolve => stream.once('drain', resolve));

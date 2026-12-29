@@ -11,6 +11,12 @@ const {setTimeout:sleep} = require('node:timers/promises');
 const pairs = ['23','32','32','23'];
 const workloads = ['single','multiplex','warm','cancel','loss-retry','slow-consumer'];
 
+function trialId(pair,protocol,name) {
+  const id = protocol + String(pair) + String(workloads.indexOf(name));
+  assert.match(id,/^[23][0-3][0-5]$/);
+  return Number(id);
+}
+
 function grade(directory) {
   const read = name => fs.readFileSync(path.join(directory,name),'utf8');
   const server = {};
@@ -22,6 +28,7 @@ function grade(directory) {
   const blocks = read('client.tsv').split(/^trial\t/m);
   assert.equal(blocks.shift(),'','unexpected preamble');
   const rows = [];
+  const firstSingle = {};
   for (const [pair,order] of pairs.entries()) {
     for (const name of workloads) {
       for (const protocol of order) {
@@ -31,8 +38,28 @@ function grade(directory) {
         assert.match(block,/\nexit\t0\n$/,'failed or incomplete trial '+expected);
         const output = block.slice(expected.length+1,-'exit\t0\n'.length);
         const sessions = server[protocol].splice(0,name === 'loss-retry' ? 2 : 1);
-        checkWire(name,protocol,sessions.join(''));
-        const result = checkProbe(name,protocol,output);
+        const id = trialId(pair,protocol,name);
+        const wire = sessions.join('');
+        checkWire(name,protocol,wire,id);
+        const result = checkProbe(name,protocol,output,id);
+        // Equal clocks are fine. A result from another trial, a re-labelled
+        // clock or a foreign body must each fail on its own.
+        if (name === 'single' && pair === 0) firstSingle[protocol] = {output,wire,id};
+        if (name === 'single' && pair === 1) {
+          const earlier = firstSingle[protocol];
+          assert.throws(()=>checkWire(name,protocol,earlier.wire,id),/exact body/);
+          assert.throws(()=>checkProbe(name,protocol,earlier.output,id),/summary trial identity/);
+          assert.throws(()=>checkProbe(name,protocol,output.replace('trial='+id,'trial='+earlier.id),id),
+            /timing trial identity/);
+          const relabelled = earlier.output.replaceAll('trial='+earlier.id,'trial='+id);
+          assert.throws(()=>checkProbe(name,protocol,relabelled,id),/ordered data/);
+          checkProbe(name,protocol,relabelled.replaceAll('\t'+earlier.id+':','\t'+id+':'),id);
+        }
+        if (name === 'loss-retry') {
+          const start = output.match(/^event\t1\t3\t1\t\n/m)[0];
+          const early = start+output.replace(start,'');
+          assert.throws(()=>checkProbe(name,protocol,early,id),/second wave before/);
+        }
         for (const [i,t] of result.times.entries()) {
           rows.push({pair,order,name,protocol,attempt:i+1,
             first_header_us:t.header_us-t.submit_us,first_event_us:t.start_us-t.submit_us,
@@ -109,5 +136,5 @@ async function main() {
     physical_a1:'NOT_RUN'
   },null,2)+'\n');
 }
-module.exports = {grade,serve,pairs,workloads};
+module.exports = {grade,serve,pairs,workloads,trialId};
 if (require.main === module) main().catch(error=>{console.error(error); process.exitCode=1;});
