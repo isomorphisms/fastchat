@@ -17,7 +17,7 @@ class ReplayBarrierTest {
         val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
         try {
             val cp = listOf(CompletionWriter::class.java, Engine::class.java, Unit::class.java)
-                .map { it.protectionDomain.codeSource.location.toURI().path }
+                .map { File(checkNotNull(it.protectionDomain?.codeSource?.location).toURI()).path }
                 .distinct().joinToString(File.pathSeparator)
             val child = ProcessBuilder(File(System.getProperty("java.home"),"bin/java").path,
                 "-cp", cp, CompletionWriter::class.java.name, dir.path, mode).inheritIO().start()

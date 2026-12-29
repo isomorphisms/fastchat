@@ -47,7 +47,10 @@ duplicated in the UI.
 
 A controller allows eight simultaneous attempts per chat. One bounded FIFO
 preserves order with 64 slots for observations and eight each for Stop, Retry
-and submissions. Producers suspend under load. The screen reports refused or
+and submissions. Producers suspend under load. Only observations for that exact stream enter the controller.
+Stop and Retry are local decisions. Before submission the journal checks for
+blank text, malformed Unicode and the 512 KiB UTF-8 limit. A refusal leaves
+the draft editable and other replies running. The screen reports refused or
 stale actions. A pending Stop does not erase the start of the response. An
 adapter timeout with a live owner leaves delivery uncertain.
 
@@ -63,8 +66,10 @@ The logical address is `AppendAddress(conversation stream, byte offset)`.
 `committed ≤ durable ≤ written ≤ capacity` is represented explicitly. Capacity
 is the ordinary-file address bound, not reserved free disk space; write failures
 remain possible. On a failed write/sync the owner fails closed, attempts rollback,
-and requires reopening. A crash can leave a whole valid but unacknowledged frame;
-replay treats active requests as uncertain and never automatically resends them.
+and requires reopening. A crash can leave a whole valid but unacknowledged frame.
+After obtaining the exclusive lock, every open syncs the file before replay
+can expose a completed answer or read-only prefix. Failed recovery sync stops
+the open. Active requests become uncertain without automatic resubmission.
 
 FCM2 checksums the length-bearing header before acting on its payload length.
 Intact older FCM1 commands remain readable and new frames append after them.
@@ -94,7 +99,8 @@ still resolves its complete answer. Prompts, row metadata and the frame index
 remain resident. This is not a fixed memory bound for a single giant answer.
 
 Lazy rows have stable request/role keys. Dragging the list stops automatic following;
-“Latest messages” resumes it. Saving/recreating the screen retains draft and list
+An acknowledgement arriving after a drag clears only the submitted draft and
+leaves the new reading position alone. “Latest messages” resumes following. Saving/recreating the screen retains draft and list
 position. Canonical conversation state comes from the journal, not saved UI bundles.
 
 ## Build cost and scope exception
@@ -107,12 +113,16 @@ to Cat Food's general toolchain policy. The existing direct NativeActivity
 packager cannot package this Compose implementation without replacing its purpose.
 
 Pinned host tools: JDK 17, Gradle 8.9, AGP 8.5.2, Kotlin/Compose compiler 2.0.20,
-Compose BOM 2024.09.02, Android SDK 34/build-tools 34.0.0. No NDK, Room, WebView,
-HTTP client, Markdown framework, or model runtime is added. Dependency resolution
+Compose BOM 2024.09.02, Android SDK 34/build-tools 34.0.0. The release stays
+independent of the [debug-only FC-D1 control](fixtures.md#paired-plain-text-drawing).
+Only that control uses ICK and the NDK. The package check excludes its library
+from the release. Dependency resolution
 and checksum verification are recorded with the build. Builds happen off-device.
 
 Use the standard Gradle wrapper from a verified build host, specifying this directory
-with `-p` if the working directory differs. The build targets are `:core:test`,
+with `-p` if the working directory differs. For paired debugging, prepare both native libraries as described in the
+[comparison workflow](../.github/workflows/android-material3.yml) first.
+The build targets are `:core:test`,
 `:app:testDebugUnitTest`, `:app:assembleDebugAndroidTest`, and `:app:verifyM3Apk`.
 `verifyM3Apk` checks the finished package/version/SDK/ABI/signer and writes a digest
 receipt. The public stable development signer is documented in [signing/](signing/).

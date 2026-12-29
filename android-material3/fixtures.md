@@ -73,6 +73,35 @@ then checks uncertainty, no automatic resend, and one explicit fresh attempt.
 The fixture uses a separate private journal. The normal launcher test exercises
 the actual default app journals and deterministic provider.
 
+## Paired plain-text drawing
+
+The [paired test](app/src/androidTest/kotlin/org/isomorphisms/fastchat/material3/RendererPairTest.kt)
+holds the entire 144-byte answer, the 300 × 272 dp viewport and the initial
+empty state constant. Both receive the literal code fences. Compose uses
+Material 3 Text with 18 sp type at font scale 1. FC-D1 calls its own
+[draw_bytes](https://github.com/isomorphisms/fastchat/blob/5b6ad7069d0b9c5de2c477e25892ed098bf87e96/android/native_activity.c#L94-L152)
+on an Android Canvas in the same activity, with its usual 18 dp font, 24 dp
+line height and column calculation. Each implementation handles its own wrapping.
+
+The oracle checks the native pixels against nine hand-specified lines on a
+software canvas and refuses a short viewport. The screen test checks the byte
+count, the Compose layout and overflow flag, equal capture sizes and a change
+from the blank viewport. Keep both PNGs and paired-draw.tsv. Pair 0 warms up
+the renderers. Six further pairs alternate order. Timers start when the UI thread
+makes the frozen input eligible and stop after the first content draw returns.
+The elapsed interval includes the test scheduler. UI thread CPU omits RenderThread
+and GPU work. Neither timer measures display scanout. Capture runs outside
+the timed interval. Keep these numbers separate from launch, delivery, scrolling,
+ordinary Markdown and physical input latency.
+
+The workflow checks out the pinned FC-D1 file under pair/build, verifies the
+exact source slice and compiles a small bridge with the qualified ICK frontends.
+It verifies the retained compiler archives or rebuilds from the same pinned
+source if the download is unavailable. NDK r29 assembles and links both debug
+ABIs. The release check rejects libfcdraw.so. The normal app does not load the
+control or change its formatting. This isolates one renderer operation. Whole-app
+and physical tests still need the separate applications.
+
 ## Comparison boundary
 
 [Frozen answer](app/src/androidTest/assets/fc-d1-short.txt) is the 144-byte

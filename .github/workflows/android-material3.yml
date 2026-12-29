@@ -6,13 +6,14 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: fastchat-m3-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
   host-and-package:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 110
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -30,7 +31,55 @@ jobs:
         with:
           gradle-version: '8.9'
       - name: Provision SDK on the build host
-        run: sdkmanager 'platforms;android-34' 'build-tools;34.0.0'
+        run: sdkmanager 'platforms;android-34' 'build-tools;34.0.0' 'ndk;29.0.14206865'
+      - name: Read the exact FC-D1 renderer without merging the native application
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: 5b6ad7069d0b9c5de2c477e25892ed098bf87e96
+          sparse-checkout: android
+          path: android-material3/pair/build/native
+          persist-credentials: false
+      - name: Load the same Android compiler definitions used by the two archives
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: isomorphisms/ai-ci
+          ref: 618223d47315a180851c1539197cdcdb761a4b0d
+          sparse-checkout: ick-android
+          path: android-material3/pair/build/ai-ci
+          persist-credentials: false
+      - name: Fetch both producer stages (the Makefile verifies each digest)
+        id: stages
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          repository: isomorphisms/ai-ci
+          run-id: 41891542993
+          artifact-ids: 13355441290,13354982717
+          merge-multiple: true
+          github-token: ${{ github.token }}
+          path: android-material3/pair/build/archives
+      - name: Restore the verified ICK stages
+        if: steps.stages.outcome == 'success'
+        run: |
+          make -C android-material3/pair restore ABI=x86_64 ICK_STAGE="$RUNNER_TEMP/ick-android-x86_64-stage"
+          make -C android-material3/pair restore ABI=armeabi-v7a ICK_STAGE="$RUNNER_TEMP/ick-android-armeabi-v7a-stage"
+      # Expired artifacts must still build with the same ICK source.
+      - name: Recover ICK for the emulator from the pinned source or cache
+        if: steps.stages.outcome != 'success'
+        uses: isomorphisms/ai-ci/ick-android@618223d47315a180851c1539197cdcdb761a4b0d
+        with:
+          abi: x86_64
+          ndk: ${{ env.ANDROID_HOME }}/ndk/29.0.14206865
+      - name: Recover ICK for the phone from the pinned source or cache
+        if: steps.stages.outcome != 'success'
+        uses: isomorphisms/ai-ci/ick-android@618223d47315a180851c1539197cdcdb761a4b0d
+        with:
+          abi: armeabi-v7a
+          ndk: ${{ env.ANDROID_HOME }}/ndk/29.0.14206865
+      - name: Build the FC-D1 draw routine for the debug comparison only
+        run: |
+          make -C android-material3/pair draw ABI=x86_64 ICK_STAGE="$RUNNER_TEMP/ick-android-x86_64-stage" NDK="$ANDROID_HOME/ndk/29.0.14206865"
+          make -C android-material3/pair draw ABI=armeabi-v7a ICK_STAGE="$RUNNER_TEMP/ick-android-armeabi-v7a-stage" NDK="$ANDROID_HOME/ndk/29.0.14206865"
       - name: Test the host core and verify the A1 release and matched debug test pair
         run: gradle --no-daemon -p android-material3 :core:test :app:testDebugUnitTest :app:verifyM3Apk
       - name: Allow the hosted runner to use KVM
@@ -61,3 +110,4 @@ jobs:
             android-material3/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
             android-material3/app/build/reports/
             android-material3/core/build/reports/
+            android-material3/pair/build/*/draw.sha256

@@ -45,6 +45,7 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
+    sourceSets.getByName("debug").jniLibs.srcDir(rootProject.file("pair/build/jni"))
     buildFeatures { compose = true }
 }
 dependencies {
@@ -111,6 +112,7 @@ tasks.register("verifyM3Apk") {
             manifest.lineSequence().any { it.contains(":name") && it.contains("\"$m3Runner\"") }) { manifest }
         ZipFile(debug).use { zip ->
             for (abi in listOf("armeabi-v7a", "x86_64")) {
+                check(zip.getEntry("lib/$abi/libfcdraw.so") != null) { "Debug APK missing $abi FC-D1 renderer" }
                 check(zip.getEntry("lib/$abi/libandroidx.graphics.path.so") != null) { "Debug APK missing $abi graphics payload" }
             }
         }
@@ -133,6 +135,7 @@ tasks.register("verifyM3Apk") {
         }
         check("lib/armeabi-v7a/libandroidx.graphics.path.so" in nativeEntries &&
             nativeEntries.all { it.startsWith("lib/armeabi-v7a/") }) { "Missing or unexpected A1 payload: $nativeEntries" }
+        check(nativeEntries.none { it.endsWith("/libfcdraw.so") }) { "Test-only renderer entered release" }
         val digest = apkDigest(apk)
         val source = runTool("git", "-C", rootProject.projectDir.parentFile.path, "rev-parse", "HEAD").trim()
         val dirty = runTool("git", "-C", rootProject.projectDir.parentFile.path, "status", "--porcelain").isNotBlank()
@@ -201,6 +204,7 @@ tasks.register("runM3EmulatorTests") {
             return count
         }
         val first = exercise("before", setOf(
+            "samePlainTextSameViewport",
             "presentFrozenShortReply",
             "readingGestureAfterSendWinsOverLateAdmission",
             "refusedPromptRemainsEditableOnTheSameController",
@@ -215,6 +219,17 @@ tasks.register("runM3EmulatorTests") {
         val screenshot = receipt.resolveSibling("fc-d1-short.png")
         adb("pull", "/sdcard/Android/data/$m3Id.debug/files/fc-d1-short.png", screenshot.path)
         check(screenshot.length() > 0)
+        for (name in listOf("paired-native.png", "paired-compose.png", "paired-draw.tsv")) {
+            val destination = receipt.resolveSibling(name)
+            adb("pull", "/sdcard/Android/data/$m3Id.debug/files/$name", destination.path)
+            check(destination.length() > 0)
+        }
+        val trials = receipt.resolveSibling("paired-draw.tsv").readLines().drop(1).map { it.split('\t') }
+        check(trials.size == 14 && trials.map { it.subList(3, 7) }.distinct().size == 1)
+        trials.chunked(2).forEachIndexed { i, pair ->
+            check(pair.map { it[0].toInt() } == listOf(i, i) && pair.map { it[1] } == listOf("0", "1"))
+            check(pair.map { it[2] } == if (i % 2 == 0) listOf("native", "compose") else listOf("compose", "native"))
+        }
         // Start a new process with the same app-private files. Keep the debug installation intact.
         adb("shell", "am", "force-stop", "$m3Id.debug")
         val recovered = exercise("after", setOf("stopAndRestart"), "-e", "class", "$m3Id.AndroidReplayTest#stopAndRestart")
