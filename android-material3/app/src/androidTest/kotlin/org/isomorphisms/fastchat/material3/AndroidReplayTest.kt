@@ -1,6 +1,9 @@
 package org.isomorphisms.fastchat.material3
 
 import android.os.Process
+import androidx.compose.foundation.layout.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import android.system.Os
 import android.system.OsConstants
 import androidx.compose.material3.MaterialTheme
@@ -130,5 +133,111 @@ class AndroidReplayTest {
             compose.onNodeWithText("unfinished body").assertDoesNotExist()
             owner.cancel()
         }
+    }
+
+    // A held terminal makes the overlap deterministic even on a slow emulator.
+    @Test fun twoIndependentRepliesSurviveRestart() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val reopening = InstrumentationRegistry.getArguments().getString("restart") == "after"
+        val marker = context.filesDir.resolve("two-pane-test-pid")
+        if (!reopening) marker.writeText(Process.myPid().toString())
+        val previous = marker.readText().toInt()
+        if (reopening) assertNotEquals(previous, Process.myPid())
+        val folder = context.filesDir.resolve("two-pane-test-$previous")
+        if (!reopening) assertTrue(folder.mkdir())
+        val owner = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val allowFirst = CompletableDeferred<Unit>()
+        val allowPeer = CompletableDeferred<Unit>()
+        val outbound = CopyOnWriteArrayList<ModelRequest>()
+        fun chat(id: Long): ChatController {
+            val transport = object : Transport {
+                override fun events(request: ModelRequest) = flow {
+                    outbound.add(request)
+                    fun packet(kind: Kind, text: String = "") =
+                        Observation(request.authority, request.request, request.attempt, kind, text)
+                    emit(packet(Kind.Started))
+                    val turn = request.request.value
+                    emit(packet(Kind.Chunk, "Answer $id.$turn"))
+                    if (turn == 1L) allowFirst.await() else allowPeer.await()
+                    emit(packet(Kind.Completed))
+                }
+                override suspend fun cancel(request: RequestId, attempt: AttemptId) = Unit
+            }
+            return ChatController(owner, {
+                FileEventStore(folder, ConversationId(id), TransportAuthority(id), syncDirectory = { directory ->
+                    val fd = Os.open(directory.absolutePath, OsConstants.O_RDONLY, 0)
+                    try { Os.fsync(fd) } finally { Os.close(fd) }
+                })
+            }, transport)
+        }
+        val chats = listOf(chat(1), chat(2))
+        val slots = List(2) { SendSlot(owner) }
+        compose.setContent {
+            MaterialTheme {
+                Column(Modifier.fillMaxSize()) {
+                    chats.forEachIndexed { i, controller ->
+                        Box(Modifier.weight(1f).fillMaxWidth().testTag("pane$i")) {
+                            ConversationScreen(controller, slots[i], "Local $i")
+                        }
+                    }
+                }
+            }
+        }
+        fun inside(i: Int, matcher: SemanticsMatcher) = matcher and hasAnyAncestor(hasTestTag("pane$i"))
+        fun sendBoth(turn: Int) {
+            for (i in 0..1) {
+                compose.onNode(inside(i, hasTestTag("composer"))).performTextReplacement("Question $i.$turn")
+                compose.onNode(inside(i, hasTestTag("send"))).performClick()
+            }
+            compose.waitUntil(15000) { chats.all { controller ->
+                val rows = controller.state.value.messages
+                rows.size == 2 * turn && rows.last().phase == Phase.Streaming
+            } }
+            for (i in 0..1) {
+                val row = chats[i].state.value.messages.last()
+                assertEquals(RequestId(turn.toLong()), row.request)
+                assertEquals(AttemptId(turn.toLong()), row.attempt)
+                assertNull(row.body)
+            }
+        }
+        fun inspect(i: Int, row: Int, answer: String, foreign: String) {
+            compose.onNode(inside(i, hasTestTag("messages"))).performScrollToIndex(row)
+            compose.waitUntil(15000) { compose.onAllNodes(inside(i, hasText(answer))).fetchSemanticsNodes().size == 1 }
+            compose.onNode(inside(i, hasText(answer))).performScrollTo().assertIsDisplayed()
+            compose.onNode(inside(i, hasText(foreign))).assertDoesNotExist()
+        }
+        compose.waitUntil(15000) { chats.none { it.state.value.loading } }
+        chats.forEach { assertNull(it.state.value.error) }
+        if (!reopening) {
+            sendBoth(1)
+            allowFirst.complete(Unit)
+            compose.waitUntil(15000) { chats.all { it.state.value.messages.last().phase == Phase.Completed } }
+            inspect(0, 1, "Answer 1.1", "Answer 2.1")
+            inspect(1, 1, "Answer 2.1", "Answer 1.1")
+            sendBoth(2)
+            compose.onNode(inside(0, hasText("Stop"))).performScrollTo().performClick()
+            compose.waitUntil(15000) { chats[0].state.value.messages.last().phase == Phase.Cancelled }
+            assertEquals(Phase.Streaming, chats[1].state.value.messages.last().phase)
+            allowPeer.complete(Unit)
+            compose.waitUntil(15000) { chats[1].state.value.messages.last().phase == Phase.Completed }
+            for (i in 0..1) assertEquals(listOf("Question $i.1", "Question $i.2"),
+                outbound.filter { it.conversation == ConversationId(i + 1L) }.map { it.prompt })
+        }
+        val a = chats[0].state.value.messages
+        val b = chats[1].state.value.messages
+        assertEquals(4, a.size)
+        assertEquals(4, b.size)
+        assertEquals("Answer 1.1", a[1].text)
+        assertEquals("Answer 2.1", b[1].text)
+        assertEquals(Phase.Cancelled, a.last().phase)
+        assertNull(a.last().body)
+        assertEquals("Answer 2.2", b.last().text)
+        inspect(0, 3, "Stopped", "Answer 1.2")
+        inspect(1, 3, "Answer 2.2", "Answer 1.2")
+        inspect(0, 1, "Answer 1.1", "Answer 2.1")
+        compose.onNode(inside(1, hasText("Answer 2.2"))).assertIsDisplayed()
+        inspect(1, 1, "Answer 2.1", "Answer 1.1")
+        if (reopening) assertTrue(outbound.isEmpty())
+        runBlocking { owner.coroutineContext.job.cancelAndJoin() }
     }
 }

@@ -44,11 +44,20 @@ class ApplicationTest {
         compose.onNodeWithText("Two chats").performClick()
         compose.waitUntil(15000) { !app.second.state.value.loading }
         assertTrue(app.second.state.value.messages.isEmpty())
-        compose.onNode(hasTestTag("composer") and hasAnyAncestor(hasTestTag("secondPane"))).performTextInput(":short")
+        compose.onNode(hasTestTag("composer") and hasAnyAncestor(hasTestTag("secondPane"))).performTextInput("second question")
         compose.onNode(hasTestTag("send") and hasAnyAncestor(hasTestTag("secondPane"))).performClick()
         compose.waitUntil(15000) { app.second.state.value.messages.lastOrNull()?.phase == Phase.Completed }
         assertEquals(count + 2, controller.state.value.messages.size)
-        assertEquals(":short", app.second.state.value.messages.first().text)
+        assertEquals("second question", app.second.state.value.messages.first().text)
+        assertEquals(Fixtures.response, app.second.state.value.messages.last().text)
+        val firstReply = hasText("bounded windows", substring = true) and hasAnyAncestor(hasTestTag("firstPane"))
+        val secondReply = hasText("Deterministic response") and hasAnyAncestor(hasTestTag("secondPane"))
+        compose.waitUntil(15000) {
+            compose.onAllNodes(firstReply).fetchSemanticsNodes().size == 1 &&
+                compose.onAllNodes(secondReply).fetchSemanticsNodes().size == 1
+        }
+        compose.onNode(hasText("bounded windows", substring = true) and hasAnyAncestor(hasTestTag("secondPane"))).assertDoesNotExist()
+        compose.onNode(hasText("Deterministic response") and hasAnyAncestor(hasTestTag("firstPane"))).assertDoesNotExist()
         compose.onNodeWithText("One chat").performClick()
         compose.onNodeWithTag("composer").assertTextContains("keep this")
     }
