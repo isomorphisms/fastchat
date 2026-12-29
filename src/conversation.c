@@ -334,7 +334,17 @@ Result conversation_open(Conversation *conversation, const char *directory) {
         return FC_STORAGE_ERROR;
     }
     if (durability_barrier(conversation, conversation->directory) != FC_OK) return FC_STORAGE_ERROR;
-    return replay_journal(conversation);
+    Result replay ← replay_journal(conversation);
+    if (replay != FC_OK) {
+        /* The native view can redraw even while submission is disabled.
+           Never expose an answer read before a failed validation or sync. */
+        conversation->poisoned ← 1;
+        conversation->phase ← FAILED;
+        conversation->extents ← (Extents){0};
+        conversation->prompt[0] ← 0;
+        conversation->prompt_length ← 0;
+    }
+    return replay;
 }
 void conversation_close(Conversation *conversation) {
     if (conversation->response >= 0) close(conversation->response);
