@@ -41,15 +41,26 @@ class AndroidReplayTest {
             val slot = SendSlot(owner)
             compose.setContent { MaterialTheme { ConversationScreen(controller, slot, "Draft") } }
             compose.waitUntil(15000) { !controller.state.value.loading }
-            compose.onNodeWithTag("composer").performTextReplacement("keep this draft")
-            compose.onNodeWithTag("send").performClick()
-            compose.waitUntil(15000) { controller.state.value.notice != null }
-            compose.onNodeWithText("Send declined", substring = true).performClick()
-            compose.onNodeWithTag("composer").assertTextContains("keep this draft")
-            compose.onNodeWithTag("composer").performTextReplacement(":short")
-            compose.onNodeWithTag("send").performClick()
-            compose.waitUntil(15000) { controller.state.value.messages.lastOrNull()?.phase == Phase.Completed }
-            assertEquals(listOf(":short"), controller.state.value.messages.filter { it.fromUser }.map { it.text })
+            // Alternate refusal and successful publication on the same IO owner.
+            // Wait for the submission slot as well as the store, without sleeps.
+            repeat(3) { round ->
+                val draft = if (round == 0) "keep this draft" else "keep this draft $round"
+                compose.onNodeWithTag("composer").performTextReplacement(draft)
+                compose.waitUntil(15000) { slot.pending == null }
+                compose.onNodeWithTag("send").assertIsEnabled().performClick()
+                compose.waitUntil(15000) { controller.state.value.notice != null && slot.pending == null }
+                compose.onNodeWithText("Send declined", substring = true).performClick()
+                compose.onNodeWithTag("composer").assertTextContains(draft)
+                compose.onNodeWithTag("composer").performTextReplacement(":short")
+                compose.onNodeWithTag("send").assertIsEnabled().performClick()
+                compose.waitUntil(15000) {
+                    val messages = controller.state.value.messages
+                    messages.count { !it.fromUser && it.phase == Phase.Completed } == round + 1 &&
+                        messages.lastOrNull()?.phase == Phase.Completed && slot.pending == null
+                }
+                assertEquals(List(round + 1) { ":short" },
+                    controller.state.value.messages.filter { it.fromUser }.map { it.text })
+            }
         } finally {
             runBlocking { owner.coroutineContext.job.cancelAndJoin() }
             folder.deleteRecursively()

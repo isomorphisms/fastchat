@@ -34,7 +34,9 @@ class SendSlot(private val scope: CoroutineScope) {
 
 @Composable
 fun ConversationScreen(controller: ChatController, slot: SendSlot, title: String) {
-    val state by controller.state.collectAsStateWithLifecycle()
+    // The producer runs on IO. Publish snapshots on the UI thread even if the
+    // test frame clock resumes a collector inline on the producer's thread.
+    val state by controller.state.collectAsStateWithLifecycle(context = Dispatchers.Main.immediate)
     ConversationContent(state, controller::send, { r, a -> controller.cancel(r, a) },
         { r, a -> controller.retry(r, a) }, controller::loadLongThread, slot, title, controller::dismissNotice)
 }
@@ -52,7 +54,7 @@ fun ConversationContent(state: ScreenState, onSend: suspend (String) -> Boolean,
     var readingRevision by rememberSaveable { mutableLongStateOf(0L) }
     val pending = sending.pending
     LaunchedEffect(pending) {
-        if (pending != null) {
+        if (pending != null) withContext(Dispatchers.Main.immediate) {
             val admitted = pending.result.await()
             if (admitted && sending.pending === pending && revision == pending.revision) {
                 draft = TextFieldValue()
