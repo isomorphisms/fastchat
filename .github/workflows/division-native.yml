@@ -1,5 +1,7 @@
 name: Qualified HTTP/2 division source producer
 on:
+  push:
+    branches: [sun/transport-http2]
   pull_request:
   workflow_dispatch:
 permissions:
@@ -20,14 +22,8 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          repository: dilapidated-shed/grease
-          run-id: 37478624499
-          artifact-ids: 11419719229
-          github-token: ${{ github.token }}
-          merge-multiple: true
-          path: grease
+      - name: Restore or rebuild the digest-checked Grease runtime
+        uses: isomorphisms/fastchat/.github/actions/pinned-grease@e9d2e12824ae925f5027ef79c5b0e13c25e6dcce
       - name: Exact Grease and original build prerequisites
         run: |
           chmod +x grease/_bin/cxx-asan/ysh
