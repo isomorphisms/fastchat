@@ -1,0 +1,40 @@
+#!/usr/bin/env grease
+# Producer-only, no network or application installation. Run from any directory.
+set -eu -o pipefail
+if (len(ARGV) < 3) {
+  echo 'usage: test-journal-native.grease ICK_DRIVER LEGACY_CHECKOUT OUTPUT_DIRECTORY [compile/link options...]'
+  exit 2
+}
+var compiler = ARGV[0]
+var legacy = ARGV[1]
+var output = ARGV[2]
+var flags = ARGV[3:]
+var script_directory = $(dirname "$0")
+var repository = $(realpath "$script_directory/..")
+test -x "$compiler"
+test -d "$legacy"
+var support = $(dirname $("$compiler" -print-prog-name=cc1))
+test -d "$support"
+test $(git -C "$legacy" rev-parse HEAD) = 9e11d5a4f804685c3093e310c8dd865599669d2e
+git -C "$legacy" diff --quiet HEAD -- src third-party/appendfat-arena
+# The candidate qualifies these exact wire implementations, not a rewritten core.
+git -C "$repository" diff --quiet f91a9cc7a40b0585066bbf28454305a5553bd45e -- \
+  src/conversation.c src/conversation.h src/admission.generated.h src/file_window.h src/utf8_scalar.h \
+  third-party/appendfat-arena
+mkdir -p "$output"
+# Literal arrow source goes through ICK itself. No lowering or stock C fallback.
+"$compiler" "-B$support/" -std=c11 -D_FILE_OFFSET_BITS=64 -DFC_FAULT_TESTING \
+  -O2 -Wall -Wextra -Werror "-I$repository/src" "-I$repository/third-party/appendfat-arena" \
+  @flags "$repository/src/conversation.c" "$repository/tests/native_archive.c" \
+  -o "$output/current-native"
+"$compiler" "-B$support/" -std=c11 -D_FILE_OFFSET_BITS=64 -DFC_FAULT_TESTING -DFC_ARCHIVE_LEGACY \
+  -O2 -Wall -Wextra -Werror "-I$legacy/src" "-I$legacy/third-party/appendfat-arena" \
+  @flags "$legacy/src/conversation.c" "$repository/tests/native_archive.c" \
+  -o "$output/legacy-native"
+git -C "$repository" rev-parse HEAD > "$output/candidate-source.txt"
+git -C "$legacy" rev-parse HEAD > "$output/legacy-source.txt"
+"$compiler" --version > "$output/compiler-version.txt"
+sha256sum "$compiler" "$support/cc1" "$output/current-native" "$output/legacy-native" > "$output/native-binaries.sha256"
+sha256sum "$repository/src/conversation.c" "$repository/tests/native_archive.c" \
+  "$repository/tests/test_native_archive.py" "$legacy/src/conversation.c" > "$output/native-source.sha256"
+python3 "$repository/tests/test_native_archive.py" "$output/current-native" "$output/legacy-native" "$output"
