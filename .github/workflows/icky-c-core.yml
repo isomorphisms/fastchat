@@ -55,7 +55,7 @@ jobs:
           src/conversation.c src/render_policy.c src/fixture_transport.c src/provider.c src/settings.c
           transport/native/sse.c
           third-party/appendfat-arena/appendfat_arena.c
-          tests/conversation.c icky-lua.o -Wl,--gc-sections -lm -ldl -o core-tests
+          tests/conversation.c tests/page_controls.c icky-lua.o -Wl,--gc-sections -lm -ldl -o core-tests
       - name: Deterministic fault, transport and replay suite
         run: ./core-tests
       - name: Refresh mutation-test package metadata
@@ -66,8 +66,8 @@ jobs:
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           repository: dilapidated-shed/grease
-          run-id: 38206821183
-          artifact-ids: 12192502970
+          run-id: 41253994123
+          artifact-ids: 13062637698
           github-token: ${{ github.token }}
           merge-multiple: true
           path: grease
