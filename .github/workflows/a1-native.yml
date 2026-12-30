@@ -39,14 +39,7 @@ jobs:
       - name: Refuse missing and mismatched TAB_P10 inventories (synthetic)
         run: sh tests/tablet-selection.sh
       - name: Current Grease implementation runtime
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          repository: dilapidated-shed/grease
-          run-id: 41253994123
-          artifact-ids: 13062637698
-          merge-multiple: true
-          github-token: ${{ github.token }}
-          path: grease
+        uses: isomorphisms/fastchat/.github/actions/pinned-grease@416775d6a717211c091c566ceae32426e086127a
       - name: Runtime file modes
         run: chmod +x grease/_bin/cxx-asan/ysh
       - name: Exact Grease identity
