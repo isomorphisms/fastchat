@@ -2,6 +2,7 @@
 # Read-only candidate selection, not APK signature validation or installation.
 # Cat Food inventories are observations, not cryptographic attestation.
 set -eu
+export LC_ALL=C
 fail() { printf 'FastChat TAB_P10 selector: %s\n' "$*" >&2; exit 2; }
 [ "$#" -eq 3 ] || fail 'usage: select-tablet-apk.sh INVENTORY PAIRED_OUTPUT EXPECTED_SOURCE_SHA'
 inventory=$1
@@ -9,7 +10,8 @@ bundle=$2
 source=$3
 [ -f "$inventory" ] || fail 'device inventory unavailable'
 case "$bundle" in /*) ;; *) fail 'paired output path must be absolute' ;; esac
-printf '%s\n' "$source" | grep -Eq '^[0-9a-f]{40}$' || fail 'source must be an exact commit'
+case "$source" in *[!0-9a-f]*) fail 'source must be an exact commit' ;; esac
+[ "${#source}" -eq 40 ] || fail 'source must be an exact commit'
 awk -F '\t' '
     NR==1 {if($0!="# catfood-device-inventory-v1") bad=1}
     $1=="meta" {
@@ -39,7 +41,7 @@ apk="$bundle/fastchat-arm64-v8a.apk"
 [ -f "$plan" ] && [ -f "$binding" ] || fail 'tablet plan/source binding unavailable'
 awk -F '\t' -v expected="$source" '
     $1=="schema" {n["schema"]++; if($2!="catfood-android-build-plan-v1") bad=1}
-    $1=="source_sha" {n["source"]++; if($2!=expected) bad=1}
+    $1=="source_sha" {n["source"]++; if(NF!=2 || "@" $2!="@" expected) bad=1}
     $1=="requested_target" {n["requested"]++; if($2!="tablet") bad=1}
     $1=="package_id" {n["package"]++; if($2!="org.isomorphisms.fastchat.diskstreaming.arena") bad=1}
     $1=="tablet" {n["tablet"]++; if($2!="TAB_P10" || $3!="arm64-v8a" ||
@@ -52,9 +54,39 @@ awk -F '\t' -v expected="$source" '
     }
 ' "$plan" || fail 'tablet plan source/target differs from expected'
 awk -F '\t' -v expected="$source" '
-    $1=="source_commit" {n++; if($2!=expected) bad=1}
-    END {exit bad || n!=1}
-' "$binding" || fail 'native source binding differs from expected revision'
+    $1=="source_commit" {sources++; if(NF!=2 || "@" $2!="@" expected) bad=1}
+    $1=="abi" {abis++; if(NF!=2 || $2!="arm64-v8a") bad=1}
+    END {exit bad || sources!=1 || abis!=1}
+' "$binding" || fail 'native binding requires one matching source and one ARM64 ABI'
 [ -s "$apk" ] || fail 'ARM64 candidate unavailable'
+
+# The paired producer retains a digest for the stripped library. Compare the
+# selected member itself, regardless of what the APK filename claims.
+digests="$bundle/arm64-v8a/native/native-digests.txt"
+[ -f "$digests" ] || fail 'native digests unavailable'
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+trap 'exit 2' HUP INT TERM
+member=lib/arm64-v8a/libfastchat.so
+unzip -Z1 "$apk" > "$work/entries" || fail 'unreadable APK'
+awk -v member="$member" '$0==member {n++} END {exit n!=1}' "$work/entries" ||
+    fail 'expected exactly one ARM64 FastChat library'
+unzip -p "$apk" "$member" > "$work/native.so" || fail 'unreadable FastChat library'
+digest=$(sha256sum < "$work/native.so")
+awk -v digest="${digest%% *}" '
+    /\/libfastchat[.]so$/ {n++; if("@" $1!="@" digest) bad=1}
+    END {exit bad || n!=1}
+' "$digests" || fail 'packaged library differs from native build'
+readelf -h "$work/native.so" > "$work/header" || fail 'invalid native ELF'
+awk '
+    $1=="Class:" && $2=="ELF64" {width++}
+    $1=="Data:" && /little endian/ {little++}
+    $1=="Type:" && $2=="DYN" {shared++}
+    $1=="Machine:" && $2=="AArch64" {arm++}
+    END {exit width!=1 || little!=1 || shared!=1 || arm!=1}
+' "$work/header" || fail 'native payload is not an ARM64 shared object'
+strings -a "$work/native.so" > "$work/strings" || fail 'cannot read native source identity'
+grep -Fxq "$source" "$work/strings" || fail 'native payload lacks the bound source revision'
+apk_digest=$(sha256sum < "$apk") || fail 'cannot hash APK'
 printf 'status\tELIGIBLE_ONLY\ntarget\ttablet\nabi\tarm64-v8a\nsource_commit\t%s\napk\t%s\napk_sha256\t%s\nsigner\tNOT_VERIFIED\nphysical_install\tNOT_RUN\n' \
-    "$source" "$apk" "$(sha256sum "$apk" | awk '{print $1}')"
+    "$source" "$apk" "${apk_digest%% *}"

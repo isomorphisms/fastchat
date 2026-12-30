@@ -13,9 +13,14 @@ deletes them. A signature conflict requires investigation, not an uninstall.
 Both ABI builds remain maintained. The existing C67 ARM64 result is not physical
 tablet acceptance. A paired build provides `android-plan-tablet.tsv`, distinct
 from the historical phone/C67 ABI plan. The read-only
-`scripts/select-tablet-apk.sh INVENTORY PAIRED_OUTPUT SOURCE_SHA` selects
-a source-bound candidate from Cat Food inventory metadata; it does **not**
-verify signing, install it, or establish that the inventory was acquired live.
+`scripts/select-tablet-apk.sh INVENTORY PAIRED_OUTPUT SOURCE_SHA` runs on
+the build host with unzip, sha256sum and GNU binutils. Keep the producer's
+`arm64-v8a/native/source-binding.tsv` and `native-digests.txt` alongside
+the plan and APK in their original layout. The selector checks the tablet
+inventory and plan, the unique source and ABI rows, and the digest, ELF
+architecture and embedded revision of the packaged ARM64 library.
+Eligibility leaves signature verification, installation and live inventory
+acquisition outstanding.
 
 Download only an artifact whose source, SHA-256, package, version, ABI and signer
 match its producer receipt. Hosted checks and artifacts are linked from
