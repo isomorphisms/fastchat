@@ -84,6 +84,23 @@ def scan(records,arena,**kw):
     return reader.scan(io.BytesIO(b"".join(records)),io.BytesIO(arena),**kw)
 
 
+def publication_cases():
+    # Vary which event first references x. Rebuild both CRCs independently.
+    # FC03 follows a completed FC02 turn, so the new attempt has a nonzero base.
+    records, arena, _, _ = fixture()
+    for attempt, count, base in ((1, 2, 0), (2, 8, 3)):
+        for name, events, valid in (
+                ("start",    [(2,1), (4,1)], False),
+                ("complete", [(2,0), (4,1)], False),
+                ("prefix",   [(2,0), (3,1), (4,1)], True),
+                ("empty",    [(2,0), (4,0)], True)):
+            history = records[:count]
+            for event, size in events:
+                history.append(encode(len(history)+1, attempt, attempt, base+size,
+                                      b"x"[:size], event))
+            yield name, attempt, history, arena[:base]+b"x", valid
+
+
 def changed(raw, offset, data, repair=True):
     out = bytearray(raw)
     out[offset:offset+len(data)] = data
@@ -94,6 +111,43 @@ def changed(raw, offset, data, repair=True):
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_only_prefix_publishes_response_bytes(self):
+        for name, attempt, records, arena, valid in publication_cases():
+            with self.subTest(case=name, attempt=attempt):
+                if valid:
+                    result = scan(records, arena, wanted_attempt=attempt)
+                    self.assertEqual(result["phase"], "completed")
+                    start, end = result["selected_attempt_range"]
+                    self.assertEqual(arena[start:end], b"" if name == "empty" else b"x")
+                    continue
+                with self.assertRaisesRegex(reader.Invalid, "PREFIX"):
+                    scan(records, arena)
+                with tempfile.TemporaryDirectory() as tmp:
+                    source = Path(tmp)/"original"
+                    source.mkdir()
+                    journal = b"".join(records)
+                    (source/"history.events").write_bytes(journal)
+                    (source/"responses.arena").write_bytes(arena)
+                    target = Path(tmp)/"refused.zip"
+                    with self.assertRaisesRegex(reader.Invalid, "PREFIX"):
+                        reader.backup(source, target)
+                    self.assertFalse(target.exists())
+                    self.assertEqual((source/"history.events").read_bytes(), journal)
+                    self.assertEqual((source/"responses.arena").read_bytes(), arena)
+
+    def test_prefix_must_advance_and_completion_cannot_extend_it(self):
+        records, arena, _, _ = fixture()
+        # First attempt ends with two PREFIX records for a split UTF-8 scalar.
+        # The second attempt reaches a TOOL event after publishing "partial".
+        self.assertEqual(scan(records[:6], arena)["phase"], "completed")
+        for event in (3, 4, 5, 7, 8, 11):
+            with self.subTest(event=event):
+                reply = b"partial" if event == 3 else b"partialx"
+                extra = encode(11, 2, 2, 3+len(reply), reply, event,
+                               b"tool" if event == 11 else b"")
+                with self.assertRaisesRegex(reader.Invalid, "PREFIX"):
+                    scan(records[:10]+[extra], arena[:10]+b"x")
+
     def test_incomplete_native_scalar_prefixes_and_completed_invalid_scalars(self):
         for prefix in (b"\xe0\x80", b"\xed\xa0", b"\xf4\x90"):
             with self.subTest(prefix=prefix):

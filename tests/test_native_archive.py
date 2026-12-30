@@ -13,7 +13,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import fc_journal_archive as reader
-from test_fc_journal_archive import fixture, changed, le
+from test_fc_journal_archive import fixture, changed, le, publication_cases
 
 
 def digest(path):
@@ -91,6 +91,30 @@ class NativeArchiveTests(unittest.TestCase):
         self.assertEqual(self.clone_dump(store, "legacy-reader", LEGACY),
                          self.clone_dump(store, "current-reader"))
         self.roundtrip(store)
+
+    def test_publication_against_pinned_native_replay(self):
+        # Both pinned native readers accept monotone, checksum-correct extents
+        # even when neither pinned writer could have published those bytes.
+        for name, attempt, records, arena, valid in publication_cases():
+            with self.subTest(case=name, attempt=attempt):
+                tag = name + str(attempt)
+                store = self.root / tag
+                store.mkdir()
+                (store / "history.events").write_bytes(b"".join(records))
+                (store / "responses.arena").write_bytes(arena)
+                before = self.pair(store)
+                dump = self.clone_dump(store, "current-" + tag)
+                if attempt == 1:  # Pre-FC03 binary only understands FC02.
+                    self.assertEqual(dump, self.clone_dump(store, "legacy-" + tag, LEGACY))
+                response = dump.splitlines()[-1]
+                self.assertEqual(response, b"response\t" + (b"" if name == "empty" else b"78"))
+                if valid:
+                    bounds = self.scan(store, wanted_attempt=attempt)["selected_attempt_range"]
+                    self.assertEqual(arena[slice(*bounds)].hex().encode(), response.split(b"\t")[1])
+                else:
+                    with self.assertRaisesRegex(reader.Invalid, "PREFIX"):
+                        self.scan(store)
+                self.assertEqual(self.pair(store), before)
 
     def test_actual_old_reader_rejects_fc03_and_accepts_projection(self):
         store = self.make()

@@ -121,7 +121,7 @@ def exact(f, n):
 
 
 def scan(journal, arena, emit=None, wanted_attempt=None):
-    """Mirror the pinned replay checks without performing recovery writes."""
+    """Check pinned replay and writer publication rules without recovery writes."""
     jsize, asize = size(journal), size(arena)
     journal.seek(0)
     pos = seq = request = attempt = phase = base = extent = high = 0
@@ -183,8 +183,12 @@ def scan(journal, arena, emit=None, wanted_attempt=None):
         if event in (1,11):
             require(n != 0, "empty text payload")
             utf8(payload)
-        require(base+extent <= end <= asize, "response extent")
         old_end = base+extent
+        require(old_end <= end <= asize, "response extent")
+        # Both writers flush new bytes with PREFIX before publishing metadata.
+        # Replay alone accepts checksummed growth even on START or COMPLETE.
+        require((end > old_end) == (event == 3),
+                "response extent must advance exactly on PREFIX at sequence %d" % s)
         arena.seek(old_end)
         remaining = end-old_end
         while remaining:
