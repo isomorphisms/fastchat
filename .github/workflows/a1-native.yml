@@ -1,4 +1,4 @@
-name: FastChat A1 convergence candidate
+name: FastChat paired ABI and TAB_P10 native candidate
 on:
   pull_request:
   workflow_dispatch:
@@ -7,12 +7,21 @@ permissions:
   actions: read
 jobs:
   a1-apk:
+    name: ${{ matrix.target }} native APK
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: arm32-compat
+            abi: armeabi-v7a
+          - target: tabp10-arm64-candidate
+            abi: arm64-v8a
     timeout-minutes: 120
     env:
       ASAN_OPTIONS: detect_leaks=0
-      ANDROID_VERSION_CODE: '5'
-      ANDROID_VERSION_NAME: '0.5-candidate'
+      ANDROID_VERSION_CODE: '6'
+      ANDROID_VERSION_NAME: '0.6-candidate'
       ANDROID_MIN_SDK: '26'
       ANDROID_TARGET_SDK: '34'
       ANDROID_KEYSTORE_TYPE: JKS
@@ -27,15 +36,10 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - name: Refuse missing and mismatched TAB_P10 inventories (synthetic)
+        run: sh tests/tablet-selection.sh
       - name: Current Grease implementation runtime
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          repository: dilapidated-shed/grease
-          run-id: 38206821183
-          artifact-ids: 11727693085
-          merge-multiple: true
-          github-token: ${{ github.token }}
-          path: grease
+        uses: isomorphisms/fastchat/.github/actions/pinned-grease@416775d6a717211c091c566ceae32426e086127a
       - name: Runtime file modes
         run: chmod +x grease/_bin/cxx-asan/ysh
       - name: Exact Grease identity
@@ -45,7 +49,7 @@ jobs:
       - name: Producer compiler runtime dependencies
         run: sudo apt-get update
       - name: Matching GNU ARM assembler
-        run: sudo apt-get install -y binutils-arm-linux-gnueabi libgmp10 libmpfr6 libmpc3 libisl23 libzstd1 ripgrep
+        run: sudo apt-get install -y binutils-arm-linux-gnueabi binutils-aarch64-linux-gnu libgmp10 libmpfr6 libmpc3 libisl23 libzstd1 ripgrep
       - name: Pinned Icky Lua source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -66,16 +70,16 @@ jobs:
           packages: ''
       - name: Exact SDK and NDK
         run: sdkmanager 'ndk;29.0.14206865' 'build-tools;34.0.0' 'platforms;android-34'
-      - name: Qualified division-capable ARM C producer
+      - name: Qualified division-capable ICK C producer
         id: ick
         uses: isomorphisms/ai-ci/ick-android@015cc7901ae0b3ad262b476f24e129b53c56db95
         with:
-          abi: armeabi-v7a
+          abi: ${{ matrix.abi }}
           ndk: ${{ env.ANDROID_HOME }}/ndk/29.0.14206865
       - name: Locate the exact C frontend and declared assembler
         run: |
           echo "ICK_SUPPORT=$(dirname "$("${{ steps.ick.outputs.compiler }}" -print-prog-name=cc1)")" >> "$GITHUB_ENV"
-          ln -sfn /usr/bin/arm-linux-gnueabi-as "$(dirname "$("${{ steps.ick.outputs.compiler }}" -print-prog-name=cc1)")/as"
+          ln -sfn "/usr/bin/${{ steps.ick.outputs.gnu_target }}-as" "$(dirname "$("${{ steps.ick.outputs.compiler }}" -print-prog-name=cc1)")/as"
       - name: Pinned foreign build generator
         run: python3 -m pip install cmake==4.4.0
       - name: Exact HTTP2 dependency sources
@@ -84,12 +88,12 @@ jobs:
         run: >
           grease/_bin/cxx-asan/ysh scripts/build-http2-libraries.grease
           "$GITHUB_WORKSPACE/http2-sources" "$GITHUB_WORKSPACE/http2"
-          "$ANDROID_HOME/ndk/29.0.14206865" a1 "$(command -v cmake)"
+          "$ANDROID_HOME/ndk/29.0.14206865" "${{ matrix.abi }}" "$(command -v cmake)"
           "${{ steps.ick.outputs.compiler }}" "${{ env.ICK_SUPPORT }}"
       - name: ICK C and Icky Lua runtime; platform link
         run: >
           grease/_bin/cxx-asan/ysh scripts/build-native.grease
-          "${{ steps.ick.outputs.compiler }}" "${{ env.ICK_SUPPORT }}" "$ANDROID_HOME/ndk/29.0.14206865" icky-lua native "$GITHUB_WORKSPACE/http2/prefix"
+          "${{ steps.ick.outputs.compiler }}" "${{ env.ICK_SUPPORT }}" "$ANDROID_HOME/ndk/29.0.14206865" icky-lua native "$GITHUB_WORKSPACE/http2/prefix" "${{ matrix.abi }}"
       - name: Repeat native production and stable signer packaging
         run: >
           env ANDROID_BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
@@ -98,11 +102,25 @@ jobs:
           FC_GREASE="$GITHUB_WORKSPACE/grease/_bin/cxx-asan/ysh"
           grease/_bin/cxx-asan/ysh scripts/qualify-reproducibility.grease
           "${{ steps.ick.outputs.compiler }}" "${{ env.ICK_SUPPORT }}" "$ANDROID_HOME/ndk/29.0.14206865" icky-lua "$GITHUB_WORKSPACE/http2/prefix"
-          packaging native/libfastchat.so native-repeat fastchat.apk
+          packaging native/libfastchat.so native-repeat fastchat.apk "${{ matrix.abi }}"
+      - name: Verify ABI, source identity, stable signer and no DEX
+        run: |
+          set -eu
+          sdk="$ANDROID_HOME/build-tools/34.0.0"
+          "$sdk/apksigner" verify --verbose --print-certs fastchat.apk > signer.txt
+          observed=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' signer.txt | tr '[:upper:]' '[:lower:]' | tr -d ':[:space:]')
+          test "$observed" = "$ANDROID_EXPECTED_CERT_SHA256"
+          "$sdk/aapt2" dump badging fastchat.apk | grep -F "package: name='$ANDROID_PACKAGE_ID'"
+          unzip -Z1 fastchat.apk | grep -Fx "lib/${{ matrix.abi }}/libfastchat.so"
+          if unzip -Z1 fastchat.apk | grep -Eq '(^|/)classes[0-9]*\.dex$'; then
+            echo 'Unexpected application DEX' >&2
+            exit 1
+          fi
+          grep -Fx "$(printf 'source_commit\t%s' '${{ github.event.pull_request.head.sha || github.sha }}')" native/source-binding.tsv
       - name: Preserve stripped artifact and producer receipts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: a1-convergence-apk-${{ github.event.pull_request.head.sha || github.sha }}
+          name: ${{ matrix.target }}-convergence-apk-${{ github.event.pull_request.head.sha || github.sha }}
           if-no-files-found: error
           path: |
             fastchat.apk
