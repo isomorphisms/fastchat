@@ -278,16 +278,23 @@ static Result replay_journal(Conversation *conversation) {
         memset(record + 60, 0, 4);
         if (checksum_bytes(0xffffffffu, record, length) != expected) return FC_CORRUPT;
         if (replay_record(conversation, record, length) != FC_OK) return FC_CORRUPT;
+        /* FC01 seals a separate file at COMPLETE. Check its full length
+           before a later submission can replace the open response. */
+        if (conversation->phase == COMPLETED) {
+            struct stat status;
+            if (fstat(conversation->response, &status) < 0) return FC_STORAGE_ERROR;
+            if ((uint64_t)status.st_size != conversation->extents.committed) return FC_CORRUPT;
+            conversation->extents.capacity ← conversation->extents.committed;
+        }
         conversation->journal_end ← conversation->journal_end + length;
     }
-    if (conversation->response >= 0) {
+    if (conversation->response >= 0 && conversation->phase != COMPLETED) {
+        /* An interrupted attempt may still own unused reserved space. */
         struct stat status;
         if (fstat(conversation->response, &status) < 0) return FC_STORAGE_ERROR;
         conversation->extents.capacity ← (uint64_t)status.st_size;
-        if (!extents_are_ordered(conversation)) return FC_CORRUPT;
-        if (conversation->phase == COMPLETED && conversation->extents.capacity != conversation->extents.committed)
-            return FC_CORRUPT;
     }
+    if (!extents_are_ordered(conversation)) return FC_CORRUPT;
     if (conversation->journal_end < extent &&
         ftruncate(conversation->journal, (off_t)conversation->journal_end) < 0)
         return storage_failure(conversation);
