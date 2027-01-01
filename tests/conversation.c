@@ -143,6 +143,95 @@ static void response_cases(void) {
     remove_directory(path);
     puts("PASS empty, one/many chunks, every UTF-8 cut, disk-first visibility, duplicate terminal, completed replay");
 }
+static void arena_reuse_case(void) {
+    Conversation conversation;
+    char path[64];
+    unsigned char first[257];
+    static const unsigned char second[] ← "second";
+    memset(first, 'r', sizeof(first));
+
+    fresh_conversation(&conversation, path);
+    feed_bytes(&conversation, first, sizeof(first));
+    finish_conversation(&conversation);
+
+    uint64_t first_end ← conversation.response_base + conversation.extents.committed;
+    uint64_t arena_capacity ← conversation.arena_capacity;
+    uint64_t reserve_calls ← conversation.measurements.reserve_calls;
+    assert(arena_capacity > first_end);
+    assert(reserve_calls == 1 && conversation.measurements.reserve_bytes == arena_capacity);
+
+    assert(submit_text(&conversation, "again", 5) == FC_OK);
+    assert(admit_event(&conversation, conversation.request,
+                       conversation.attempt, START) == FC_OK);
+    assert(conversation.response_base == first_end);
+    assert(conversation.arena_capacity == arena_capacity);
+    assert(conversation.extents.capacity == arena_capacity - first_end);
+
+    feed_bytes(&conversation, second, sizeof(second) - 1);
+    finish_conversation(&conversation);
+    assert(conversation.arena_capacity == arena_capacity);
+    assert(conversation.measurements.reserve_calls == reserve_calls);
+    expect_bytes(&conversation, second, sizeof(second) - 1);
+
+    uint64_t second_base ← conversation.response_base;
+    conversation_close(&conversation);
+    assert(conversation_open(&conversation, path) == FC_OK);
+    assert(conversation.phase == COMPLETED);
+    assert(conversation.response_base == second_base);
+    assert(!conversation.measurements.reserve_calls && !conversation.measurements.reserve_bytes);
+    assert(conversation.arena_capacity == arena_capacity);
+    expect_bytes(&conversation, second, sizeof(second) - 1);
+    conversation_close(&conversation);
+    remove_directory(path);
+    puts("PASS shared response arena reuses reserved tail across attempts and replay");
+}
+
+/* FC02 seals a range. A later reply may use the rest of the same file. */
+static void arena_boundary_cases(void) {
+    static const size_t lengths[] ← {1, 65534, 65535, 65536};
+    static unsigned char second[65536];
+    memset(second, 'b', sizeof(second));
+    for (size_t i ← 0; i < 4; i ← i + 1) {
+        Conversation conversation;
+        char path[64];
+        fresh_conversation(&conversation, path);
+        feed_bytes(&conversation, (const unsigned char *)"a", 1);
+        finish_conversation(&conversation);
+        assert(conversation.measurements.reserve_calls == 1);
+        assert(conversation.measurements.reserve_bytes == 65536);
+        assert(submit_text(&conversation, "next", 4) == FC_OK);
+        assert(admit_event(&conversation, conversation.request, conversation.attempt, START) == FC_OK);
+        size_t length ← lengths[i];
+        feed_bytes(&conversation, second, length);
+        finish_conversation(&conversation);
+        uint64_t end ← 1 + length;
+        uint64_t blocks ← end > 65536 ? 2 : 1;
+        struct stat status;
+        assert(fstat(conversation.response, &status) == 0);
+        assert((uint64_t)status.st_size == blocks * 65536);
+        assert(conversation.measurements.reserve_calls == blocks);
+        assert(conversation.measurements.reserve_bytes == (uint64_t)status.st_size);
+        assert(conversation.measurements.data_bytes == end);
+        conversation_close(&conversation);
+
+        assert(conversation_open(&conversation, path) == FC_OK);
+        assert(conversation.phase == COMPLETED && conversation.response_base == 1);
+        assert(conversation.arena_high_water == end);
+        assert(conversation.arena_capacity == blocks * 65536);
+        assert(conversation.measurements.reserve_calls == 0);
+        expect_bytes(&conversation, second, length);
+        /* A byte in the earlier sealed range still belongs to its own CRC. */
+        assert(pwrite(conversation.response, "x", 1, 0) == 1);
+        assert(fsync(conversation.response) == 0);
+        conversation_close(&conversation);
+        assert(conversation_open(&conversation, path) == FC_CORRUPT);
+        assert(conversation.poisoned && !conversation.extents.eligible);
+        conversation_close(&conversation);
+        remove_directory(path);
+    }
+    puts("PASS FC02 reservation and sealed ranges at 2, 65535, 65536 and 65537 bytes");
+}
+
 /* Mutate real records, then repair their CRCs so each refusal exercises
    semantic admission rather than an accidental checksum failure. */
 static void stamp(unsigned char *record) {
@@ -206,46 +295,6 @@ static void replay_contract_cases(void) {
         remove_directory(path);
     }
     puts("PASS growing prefixes and unchanged refusal of impossible prompts, extents and tail lengths");
-}
-static void completed_file_lengths(void) {
-    for (int changed_attempt ← 0; changed_attempt <= 2; changed_attempt ← changed_attempt + 1) {
-        Conversation conversation;
-        char path[64];
-        fresh_conversation(&conversation, path);
-        /* Keep a writable descriptor across the seal solely to create an
-           extra byte outside the checksummed prefix, without changing modes. */
-        int first ← dup(conversation.response);
-        assert(first >= 0);
-        feed_bytes(&conversation, (const unsigned char *)"one", 3);
-        finish_conversation(&conversation);
-        assert(submit_text(&conversation, "next", 4) == FC_OK);
-        assert(admit_event(&conversation, conversation.request, conversation.attempt, START) == FC_OK);
-        feed_bytes(&conversation, (const unsigned char *)"two", 3);
-        finish_conversation(&conversation);
-        if (changed_attempt) {
-            int file ← changed_attempt == 1 ? first : conversation.response;
-            assert(pwrite(file, "x", 1, 3) == 1 && fsync(file) == 0);
-        }
-        assert(close(first) == 0);
-        unsigned char history[1024], copy[sizeof(history)];
-        size_t length ← (size_t)conversation.journal_end;
-        assert(length <= sizeof(history));
-        assert(pread(conversation.journal, history, length, 0) == (ssize_t)length);
-        conversation_close(&conversation);
-        assert(conversation_open(&conversation, path) == (changed_attempt ? FC_CORRUPT : FC_OK));
-        if (changed_attempt) {
-            assert(conversation.poisoned && conversation.phase == FAILED);
-            assert(!conversation.prompt_length && !conversation.extents.eligible);
-        } else {
-            assert(conversation.phase == COMPLETED && conversation.attempt == 2);
-            expect_bytes(&conversation, (const unsigned char *)"two", 3);
-        }
-        assert(pread(conversation.journal, copy, sizeof(copy), 0) == (ssize_t)length);
-        assert(!memcmp(history, copy, length));
-        conversation_close(&conversation);
-        remove_directory(path);
-    }
-    puts("PASS exact sealed length on both earlier and final completed responses");
 }
 static void cancellation_cases(void) {
     Conversation pending;
@@ -311,6 +360,8 @@ static void interrupted_cases(void) {
                                                conversation.attempt, "defg", 4);
     assert(partial.result == FC_STORAGE_ERROR && partial.consumed == 2);
     assert(conversation.extents.written == 5 && conversation.sequence == initial_events);
+    assert(conversation.measurements.reserve_calls == 1 && conversation.measurements.reserve_bytes == 65536);
+    assert(conversation.measurements.data_bytes == 5);
     assert(admit_event(&conversation, conversation.request, conversation.attempt, COMPLETE) == FC_STORAGE_ERROR);
     conversation_close(&conversation);
     assert(conversation_open(&conversation, path) == FC_OK);
@@ -330,7 +381,6 @@ static void interrupted_cases(void) {
     finish_conversation(&conversation);
     expect_bytes(&conversation, (const unsigned char *)"replacement", 11);
     conversation_close(&conversation);
-    /* The earlier interrupted attempt still has its reserved tail. */
     assert(conversation_open(&conversation, path) == FC_OK && conversation.phase == COMPLETED);
     expect_bytes(&conversation, (const unsigned char *)"replacement", 11);
     conversation_close(&conversation);
@@ -578,8 +628,8 @@ static int benchmark_response(const char *mode, const char *path) {
     double total ← drained - send_time;
     long peak_rss ← image_peak_kib();
     if (ram) {
-        printf("mode\tpeak_rss_kib\tsteady_rss_kib\tresponse_bytes\tdata_bytes\tjournal_bytes\twrites\tmax_write\tmax_view\tfirst_text_ms\tterminal_first_window_ms\tterminal_drain_ms\tgeneration_cpu_ms\treplay_ms\tresponse_crc\tsend_drain_cpu_ms\tsend_drain_ms\tsend_first_read_ms\n");
-        printf("ram\t%ld\t%ld\t%zu\t0\t0\t0\t0\t%u\t%.3f\t%.3f\t%.3f\t%.3f\tNOT_APPLICABLE\t%08x\t%.3f\t%.3f\t%.3f\n",
+        printf("mode\tpeak_rss_kib\tsteady_rss_kib\tresponse_bytes\tdata_bytes\tjournal_bytes\twrites\tmax_write\tmax_view\tfirst_text_ms\tterminal_first_window_ms\tterminal_drain_ms\tgeneration_cpu_ms\treplay_ms\tresponse_crc\tsend_drain_cpu_ms\tsend_drain_ms\tsend_first_read_ms\treserve_calls\treserve_bytes\taccounted_bytes\n");
+        printf("ram\t%ld\t%ld\t%zu\t0\t0\t0\t0\t%u\t%.3f\t%.3f\t%.3f\t%.3f\tNOT_APPLICABLE\t%08x\t%.3f\t%.3f\t%.3f\t0\t0\t0\n",
                peak_rss, steady_rss, control.length, FC_VIEW_BYTES, first_visible * 1000,
                first_final * 1000, drain_latency * 1000, generating_cpu * 1000, displayed_crc,
                total_cpu * 1000, total * 1000, (began - send_time + first_visible) * 1000);
@@ -593,14 +643,16 @@ static int benchmark_response(const char *mode, const char *path) {
         double replay_time ← clock_seconds(CLOCK_MONOTONIC) - replay_began;
         assert(conversation.response_crc == displayed_crc && conversation.extents.committed == shown);
         conversation_close(&conversation);
-        printf("mode\tpeak_rss_kib\tsteady_rss_kib\tresponse_bytes\tdata_bytes\tjournal_bytes\twrites\tmax_write\tmax_view\tfirst_text_ms\tterminal_first_window_ms\tterminal_drain_ms\tgeneration_cpu_ms\treplay_ms\tresponse_crc\tsend_drain_cpu_ms\tsend_drain_ms\tsend_first_read_ms\n");
-        printf("%s\t%ld\t%ld\t%llu\t%llu\t%llu\t%llu\t%zu\t%zu\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%08x\t%.3f\t%.3f\t%.3f\n",
+        printf("mode\tpeak_rss_kib\tsteady_rss_kib\tresponse_bytes\tdata_bytes\tjournal_bytes\twrites\tmax_write\tmax_view\tfirst_text_ms\tterminal_first_window_ms\tterminal_drain_ms\tgeneration_cpu_ms\treplay_ms\tresponse_crc\tsend_drain_cpu_ms\tsend_drain_ms\tsend_first_read_ms\treserve_calls\treserve_bytes\taccounted_bytes\n");
+        printf("%s\t%ld\t%ld\t%llu\t%llu\t%llu\t%llu\t%zu\t%zu\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%08x\t%.3f\t%.3f\t%.3f\t%llu\t%llu\t%llu\n",
                mode, peak_rss, steady_rss, (unsigned long long)shown,
                (unsigned long long)measurements.data_bytes, (unsigned long long)measurements.journal_bytes,
                (unsigned long long)measurements.write_count, measurements.maximum_write, measurements.maximum_view,
                first_visible * 1000, first_final * 1000, drain_latency * 1000,
                generating_cpu * 1000, replay_time * 1000, displayed_crc,
-               total_cpu * 1000, total * 1000, (began - send_time + first_visible) * 1000);
+               total_cpu * 1000, total * 1000, (began - send_time + first_visible) * 1000,
+               (unsigned long long)measurements.reserve_calls, (unsigned long long)measurements.reserve_bytes,
+               (unsigned long long)(measurements.data_bytes + measurements.journal_bytes + measurements.reserve_bytes));
     }
     return 0;
 }
@@ -905,8 +957,9 @@ int main(int argc, char **argv) {
     giant_framed_offer_case();
     prefix_visibility_case();
     response_cases();
+    arena_reuse_case();
+    arena_boundary_cases();
     replay_contract_cases();
-    completed_file_lengths();
     cancellation_cases();
     interrupted_cases();
     process_death_case();
