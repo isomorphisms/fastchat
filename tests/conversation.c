@@ -207,6 +207,46 @@ static void replay_contract_cases(void) {
     }
     puts("PASS growing prefixes and unchanged refusal of impossible prompts, extents and tail lengths");
 }
+static void completed_file_lengths(void) {
+    for (int changed_attempt ← 0; changed_attempt <= 2; changed_attempt ← changed_attempt + 1) {
+        Conversation conversation;
+        char path[64];
+        fresh_conversation(&conversation, path);
+        /* Keep a writable descriptor across the seal solely to create an
+           extra byte outside the checksummed prefix, without changing modes. */
+        int first ← dup(conversation.response);
+        assert(first >= 0);
+        feed_bytes(&conversation, (const unsigned char *)"one", 3);
+        finish_conversation(&conversation);
+        assert(submit_text(&conversation, "next", 4) == FC_OK);
+        assert(admit_event(&conversation, conversation.request, conversation.attempt, START) == FC_OK);
+        feed_bytes(&conversation, (const unsigned char *)"two", 3);
+        finish_conversation(&conversation);
+        if (changed_attempt) {
+            int file ← changed_attempt == 1 ? first : conversation.response;
+            assert(pwrite(file, "x", 1, 3) == 1 && fsync(file) == 0);
+        }
+        assert(close(first) == 0);
+        unsigned char history[1024], copy[sizeof(history)];
+        size_t length ← (size_t)conversation.journal_end;
+        assert(length <= sizeof(history));
+        assert(pread(conversation.journal, history, length, 0) == (ssize_t)length);
+        conversation_close(&conversation);
+        assert(conversation_open(&conversation, path) == (changed_attempt ? FC_CORRUPT : FC_OK));
+        if (changed_attempt) {
+            assert(conversation.poisoned && conversation.phase == FAILED);
+            assert(!conversation.prompt_length && !conversation.extents.eligible);
+        } else {
+            assert(conversation.phase == COMPLETED && conversation.attempt == 2);
+            expect_bytes(&conversation, (const unsigned char *)"two", 3);
+        }
+        assert(pread(conversation.journal, copy, sizeof(copy), 0) == (ssize_t)length);
+        assert(!memcmp(history, copy, length));
+        conversation_close(&conversation);
+        remove_directory(path);
+    }
+    puts("PASS exact sealed length on both earlier and final completed responses");
+}
 static void cancellation_cases(void) {
     Conversation pending;
     char pending_path[] ← "/tmp/fastchat-cancel-XXXXXX";
@@ -288,6 +328,10 @@ static void interrupted_cases(void) {
     assert(admit_event(&conversation, conversation.request, conversation.attempt, START) == FC_OK);
     feed_bytes(&conversation, (const unsigned char *)"replacement", 11);
     finish_conversation(&conversation);
+    expect_bytes(&conversation, (const unsigned char *)"replacement", 11);
+    conversation_close(&conversation);
+    /* The earlier interrupted attempt still has its reserved tail. */
+    assert(conversation_open(&conversation, path) == FC_OK && conversation.phase == COMPLETED);
     expect_bytes(&conversation, (const unsigned char *)"replacement", 11);
     conversation_close(&conversation);
     remove_directory(path);
@@ -862,6 +906,7 @@ int main(int argc, char **argv) {
     prefix_visibility_case();
     response_cases();
     replay_contract_cases();
+    completed_file_lengths();
     cancellation_cases();
     interrupted_cases();
     process_death_case();
