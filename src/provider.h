@@ -31,12 +31,17 @@ Result provider_conversation_body_for(ProviderRequestFormat, const char *model, 
 /* Borrowed during a synchronous send. The caller captures the owner, identities
    and original text when it starts assembly, and supplies the saved outgoing
    text on explicit retry. Authorization and routing remain separate. */
+typedef enum {
+    PROVIDER_APPEND_PREPARED_MESSAGE,
+    PROVIDER_COMPLETE_PREPARED_CONTEXT
+} ProviderHandoffMode;
 typedef struct {
     dev_t journal_device;
     ino_t journal_inode;
     uint64_t request, attempt;
     const char *original, *outgoing;
     size_t original_length, outgoing_length;
+    ProviderHandoffMode mode;
 } ProviderHandoff;
 Result provider_bind_handoff(const Conversation *, ProviderHandoff *);
 Result provider_conversation_body_with_handoff(ProviderRequestFormat, const char *model, Conversation *,

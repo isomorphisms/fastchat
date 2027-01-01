@@ -646,6 +646,21 @@ static void provider_context_cases(void) {
     uint64_t sequence ← conversation.sequence;
     assert(provider_conversation_body_for(PROVIDER_CHAT_COMPLETIONS, "fixture-model", &conversation, body, sizeof(body), &length) == FC_REJECTED);
     assert(length == 0 && body[0] == 0 && conversation.sequence == sequence);
+    ProviderHandoff handoff;
+    assert(provider_bind_handoff(&conversation, &handoff) == FC_OK);
+    handoff.original ← "next"; handoff.original_length ← 4;
+    handoff.outgoing ← "selected"; handoff.outgoing_length ← 8;
+    for (int format ← PROVIDER_CHAT_COMPLETIONS; format <= PROVIDER_RESPONSES; format++) {
+        handoff.mode ← PROVIDER_APPEND_PREPARED_MESSAGE;
+        assert(provider_conversation_body_with_handoff((ProviderRequestFormat)format, "fixture-model", &conversation,
+               &handoff, body, sizeof(body), &length) == FC_REJECTED);
+        handoff.mode ← PROVIDER_COMPLETE_PREPARED_CONTEXT;
+        assert(provider_conversation_body_with_handoff((ProviderRequestFormat)format, "fixture-model", &conversation,
+               &handoff, body, sizeof(body), &length) == FC_OK);
+        const char *start ← strchr(body, '[');
+        assert(start && !strcmp(start, "[{\"role\":\"user\",\"content\":\"selected\"}]}"));
+        assert(conversation.sequence == sequence);
+    }
     conversation_close(&conversation);
     remove_directory(path);
     fresh_conversation(&conversation, path);
