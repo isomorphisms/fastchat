@@ -16,15 +16,17 @@ test "$abi" = armeabi-v7a || test "$abi" = arm64-v8a || test "$abi" = x86_64
 test -f "$packaging/apk/build-nativeactivity-apk.sh"
 var source_commit = ENV.ANDROID_SOURCE_COMMIT
 var runtime = ENV.FC_GREASE
+var baksmali = ENV.ANDROID_BAKSMALI_JAR
 test $(git -C "$repository" rev-parse HEAD) = "$source_commit"
-git -C "$repository" diff --quiet HEAD -- android third-party scripts/package-native.grease
+git -C "$repository" diff --quiet HEAD -- android third-party idric/ArchiveActivity.idric scripts/package-native.grease
 test $(git -C "$packaging" rev-parse HEAD) = 38d6899706d855201239d86e1629e2620c0e8821
 git -C "$packaging" diff --quiet HEAD -- apk/build-nativeactivity-apk.sh
 # The maintained foreign packager is Bash source (not executable in its tree).
 var epoch = $(git -C "$repository" log -1 --format=%ct)
 env "SOURCE_DATE_EPOCH=$epoch" "ANDROID_EXPECTED_SOURCE_DATE_EPOCH=$epoch" \
   "ANDROID_ASSET_DIR=$repository/third-party" "ANDROID_REQUIRE_NO_DEX=0" \
-  "ANDROID_DEX_FILE=$packaging/native/presentation/Action.dex" "ANDROID_GREASE=$runtime" \
+  "ANDROID_ACTIVITY_CLASS=org.isomorphisms.fastchat.ArchiveActivity" "ANDROID_BAKSMALI_JAR=$baksmali" \
+  "ANDROID_DEX_FILE=$repository/android/ArchiveActivity.dex" "ANDROID_GREASE=$runtime" \
   "ANDROID_RES_DIR=$packaging/native/presentation/res" \
   ANDROID_EXPECTED_LABEL=FastChat \
   bash "$packaging/apk/build-nativeactivity-apk.sh" "$repository/android/AndroidManifest.xml" "$native" "$abi" "$output"

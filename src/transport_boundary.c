@@ -18,7 +18,8 @@ Result transport_boundary_provider(const TransportBoundary *boundary, const char
     strcpy(provider->origin, boundary->origin); strcpy(provider->path, path); strcpy(provider->model, model);
     return attempt_provider_valid(provider) ? FC_OK : FC_REJECTED;
 }
-Result transport_boundary_send(TransportBoundary *boundary, const char *model, const char *path) {
+static Result send_request(TransportBoundary *boundary, const char *model, const char *path,
+                           const ProviderHandoff *handoff) {
     Conversation *conversation ← boundary->provider.conversation;
     if (!boundary->engine || boundary->active || conversation->phase != SUBMITTED) return FC_REJECTED;
     AttemptProvider provider;
@@ -28,14 +29,23 @@ Result transport_boundary_send(TransportBoundary *boundary, const char *model, c
         || strcmp(provider.path, conversation->provider.path)
         || strcmp(provider.model, conversation->provider.model)) return FC_REJECTED;
     provider_open(&boundary->provider, conversation);
-    char body[8192];
+    char body[FC_PROVIDER_BYTES];
     size_t length;
-    Result result ← provider_conversation_body_for(boundary->request_format, model, conversation, body, sizeof(body), &length);
+    Result result ← handoff
+        ? provider_conversation_body_with_handoff(boundary->request_format, model, conversation, handoff, body, sizeof(body), &length)
+        : provider_conversation_body_for(boundary->request_format, model, conversation, body, sizeof(body), &length);
     if (result != FC_OK) return result;
     if (fc_submit(boundary->engine, conversation->request, conversation->attempt, path, body, length) != 0)
         return provider_terminal(&boundary->provider, TRANSPORT_LOSS);
     boundary->active ← 1;
     return FC_OK;
+}
+Result transport_boundary_send(TransportBoundary *boundary, const char *model, const char *path) {
+    return send_request(boundary, model, path, NULL);
+}
+Result transport_boundary_send_handoff(TransportBoundary *boundary, const char *model, const char *path,
+                                      const ProviderHandoff *handoff) {
+    return handoff ? send_request(boundary, model, path, handoff) : FC_REJECTED;
 }
 Result transport_boundary_authorization(TransportBoundary *boundary, const char *header) {
     return boundary->engine && fc_authorization(boundary->engine, header) == 0 ? FC_OK : FC_REJECTED;

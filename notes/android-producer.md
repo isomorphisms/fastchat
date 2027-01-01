@@ -20,3 +20,12 @@ is copied here. All compilation occurs on the producer.
 Physical install, launch, IME, layout, cancellation and visible-frame/RSS/replay
 measurements remain BLOCKED/NOT_RUN. Host reads and ELF/APK producer checks are
 not physical acceptance. Neither comparison branch is merged.
+
+The document picker uses the checked `idric/ArchiveActivity.idric` callback
+plan. It emits the click listener and the activity's native result callback
+in the same DEX. `scripts/qualify-archive-dex.grease` rebuilds the payload twice
+with the pinned android-NDK backend and Idriç bootstrap, compares it to the
+packaged bytes, and checks both class declarations with baksmali. Supply the
+same pinned baksmali as `ANDROID_BAKSMALI_JAR` when packaging a candidate or
+re-signing the C67 release. The old explicit launcher component is an alias to
+the document-picker activity. It has no separate launcher entry.

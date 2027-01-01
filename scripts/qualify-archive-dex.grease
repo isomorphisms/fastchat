@@ -1,0 +1,60 @@
+#!/usr/bin/env grease
+# Rebuild the checked callback payload and compare it with the packaged bytes.
+set -eu -o pipefail
+if (len(ARGV) !== 5) {
+  echo 'usage: qualify-archive-dex.grease ANDROID_NDK_REPO IDRIC_REPO DEXDUMP BAKSMALI NEW_OUTPUT' >&2
+  exit 2
+}
+var packager = ARGV[0]
+var core = ARGV[1]
+var dexdump = ARGV[2]
+var baksmali = ARGV[3]
+var output = ARGV[4]
+for path in "$packager" "$core" "$dexdump" "$baksmali" "$output" {
+  if (len(path) === 0 or path[0] !== '/') { echo 'absolute paths required' >&2; exit 2 }
+}
+test ! -e "$output"
+test ! -L "$output"
+umask 077
+mkdir -- "$output"
+var repository = $(realpath "$(dirname "$0")/..")
+var backend = "$output/dex/idric"
+var backend_revision = '38d6899706d855201239d86e1629e2620c0e8821'
+var compiler_revision = '740bbf2b1d9e811fd00c719c3473eede17ceea3b'
+var compiler = "$core/_/build/exec/idris2"
+var prefix = "$core/_/bootstrap-build"
+var scheme = "$core/_/.tools/bin/scheme"
+var runtime = "$core/_/build/exec/idris2_app/libidris2_support.so"
+test $(git -C "$packager" rev-parse HEAD) = "$backend_revision"
+test $(git -C "$core" rev-parse HEAD) = "$compiler_revision"
+"$compiler" --version | rg -F '740bbf2b'
+printf '%s  %s\n' 37ae4a41a8886e15c20b8362fa4250f96bbdb55e1a608199ad8b5dff068b588f "$baksmali" | sha256sum -c -
+git -C "$packager" archive "$backend_revision" dex/idric | tar -xf - -C "$output"
+
+var standard_libraries = "$prefix/idris2-0.8.0/base-0.8.0:$prefix/idris2-0.8.0/prelude-0.8.0"
+var compile_output = "$output/compile.txt"
+cd -- "$backend"
+env IDRIS2_PREFIX="$prefix" IDRIS2_PATH="$standard_libraries" CHEZ="$scheme" \
+  "$compiler" --build callback-shell.ipkg > "$compile_output" 2>&1
+env IDRIS2_PREFIX="$prefix" IDRIS2_PATH="$backend/build/ttc:$standard_libraries" CHEZ="$scheme" \
+  "$compiler" --cg chez --source-dir "$repository/idric" --build-dir "$output/build" \
+  --output-dir "$output" "$repository/idric/ArchiveActivity.idric" -o archive-activity-plan \
+  >> "$compile_output" 2>&1
+cp -- "$runtime" "$output/archive-activity-plan_app/"
+env CHEZ="$scheme" "$output/archive-activity-plan" "$output/classes.dex"
+env CHEZ="$scheme" "$output/archive-activity-plan" "$output/classes.repeat.dex"
+cmp "$output/classes.dex" "$output/classes.repeat.dex"
+cmp "$repository/android/ArchiveActivity.dex" "$output/classes.dex"
+"$dexdump" -c "$output/classes.dex" > "$output/checksum.txt"
+java -jar "$baksmali" disassemble "$output/classes.dex" -o "$output/smali"
+var action = "$output/smali/org/isomorphisms/nativeui/Action.smali"
+var activity = "$output/smali/org/isomorphisms/fastchat/ArchiveActivity.smali"
+test $(find "$output/smali" -type f -name '*.smali' | wc -l) -eq 2
+rg -Fqx '.implements Landroid/view/View$OnClickListener;' "$action"
+rg -Fqx '.method public native onClick(Landroid/view/View;)V' "$action"
+rg -Fqx '.super Landroid/app/NativeActivity;' "$activity"
+rg -Fqx '.method public native onActivityResult(IILandroid/content/Intent;)V' "$activity"
+test $(rg -c '^\.method .* native ' "$activity") -eq 1
+sha256sum "$repository/idric/ArchiveActivity.idric" "$output/classes.dex" > "$output/sha256.txt"
+printf 'backend_revision\t%s\ncompiler_revision\t%s\n' "$backend_revision" "$compiler_revision" > "$output/producer.tsv"
+echo 'PASS checked archive callback plan, byte-identical rebuild and independent DEX decoding'

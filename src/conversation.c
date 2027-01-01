@@ -2,6 +2,8 @@
 #include "conversation.h"
 #include "admission.generated.h"
 #include "appendfat_arena.h"
+#include "file_window.h"
+#include "utf8_scalar.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -80,16 +82,7 @@ static Result decode_provider(const unsigned char *bytes, size_t length, Attempt
     return attempt_provider_valid(provider) ? FC_OK : FC_CORRUPT;
 }
 static int read_exact(int file, void *bytes, size_t length, uint64_t offset) {
-    unsigned char *destination ← bytes;
-    size_t read_bytes ← 0;
-    while (read_bytes < length) {
-        ssize_t count ← pread(file, destination + read_bytes, length - read_bytes,
-                             (off_t)(offset + read_bytes));
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) return 0;
-        read_bytes ← read_bytes + (size_t)count;
-    }
-    return 1;
+    return read_file_exact(file, bytes, length, offset) == FILE_READ_OK;
 }
 static Result storage_failure(Conversation *conversation) {
     conversation->poisoned ← 1;
@@ -672,26 +665,7 @@ Result read_history_window(Conversation *conversation, const HistoryTurn *turn, 
     return valid ? FC_OK : FC_INVALID_TEXT;
 }
 size_t complete_utf8_prefix(const unsigned char *bytes, size_t length, int *valid) {
-    size_t position ← 0;
-    *valid ← 1;
-    while (position < length) {
-        unsigned first ← bytes[position];
-        size_t width ← first < 0x80 ? 1 : first >= 0xc2 && first <= 0xdf ? 2
-            : first >= 0xe0 && first <= 0xef ? 3 : first >= 0xf0 && first <= 0xf4 ? 4 : 0;
-        if (!width) { *valid ← 0; return position; }
-        if (length - position < width) return position;
-        unsigned codepoint ← first & (width == 1 ? 0x7f : width == 2 ? 0x1f : width == 3 ? 0x0f : 7);
-        for (size_t continuation ← 1; continuation < width; continuation ← continuation + 1) {
-            unsigned next ← bytes[position + continuation];
-            if ((next & 0xc0) != 0x80) { *valid ← 0; return position; }
-            codepoint ← (codepoint << 6) | (next & 0x3f);
-        }
-        if ((width == 2 && codepoint < 0x80) || (width == 3 && codepoint < 0x800)
-            || (width == 4 && codepoint < 0x10000) || codepoint > 0x10ffff
-            || (codepoint >= 0xd800 && codepoint <= 0xdfff)) { *valid ← 0; return position; }
-        position ← position + width;
-    }
-    return position;
+    return utf8_complete_prefix(bytes, length, valid);
 }
 Result read_response_window(Conversation *conversation, uint64_t offset, int streaming,
                             unsigned char *bytes, size_t capacity, size_t *length) {

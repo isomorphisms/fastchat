@@ -12,11 +12,23 @@ live-provider and independent producer acceptance.**
 - Durable conversation history and provider/model identity for each attempt.
 - In-app HTTPS provider setup for Chat Completions or Responses requests.
 - Private, atomic settings replacement and draft checkpoints across restart.
-- NativeActivity with no application DEX, Java, Kotlin or Gradle.
+- NativeActivity with an Idriç-generated DEX for platform callbacks. Application logic is native.
 
 Start with [installation and provider setup](INSTALL.md). The work continues in
 [isomorphisms/fastchat PR #17, “Native FastChat: composer, provider setup, durable drafts and paired APKs”](https://github.com/isomorphisms/fastchat/pull/17).
 Use only the signed artifact and source revision identified by its receipt.
+
+## Import a prepared conversation
+
+Choose **Import archive** and select the prepared USTAR snapshot through the
+Android document picker. FastChat reads with temporary document access and
+validates the graph, message bytes, and snapshot digest before adding it to
+private storage. The picker accepts one prepared `conversation-files 1`
+snapshot per archive, up to 512 MiB of archive bytes.
+
+Open **Imported conversation** to choose a snapshot. The reader remembers the
+last displayed position for each snapshot. If Android stops the app during
+import, reopen FastChat and select the archive again.
 
 ## Hardware evidence
 
