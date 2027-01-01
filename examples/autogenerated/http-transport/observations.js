@@ -81,15 +81,21 @@ function checkWire(name, protocol, text, trial) {
   }
 }
 
+const rssFields = ['ru_maxrss_kib','active_rss_kib','idle_rss_kib'];
+
 function fields(parts, required) {
+  // Timing and metrics share a report row. Neither may supply its own
+  // attempt, protocol or derived latency, even once under a new name.
+  const allowed = required.split(' ');
   const result = {};
   for (const field of parts) {
     const [k,v,...extra] = field.split('=');
-    assert.ok(/^[a-z_]+$/.test(k) && !Object.hasOwn(result,k) && extra.length === 0 &&
-      /^-?\d+(?:\.\d+)?$/.test(v) && Number.isFinite(Number(v)), 'invalid field ' + field);
+    assert.ok(allowed.includes(k) && !Object.hasOwn(result,k) && extra.length === 0 &&
+      (k === 'wall_ms' ? /^\d+(?:\.\d+)?$/ : /^-?\d+$/).test(v) &&
+      Number.isFinite(Number(v)), 'invalid field ' + field);
     result[k] = Number(v);
   }
-  for (const k of required.split(' ')) {
+  for (const k of allowed) {
     assert.ok(Object.hasOwn(result,k) && (k === 'wall_ms' || Number.isSafeInteger(result[k])), 'required field ' + k);
   }
   return result;
@@ -105,8 +111,9 @@ function checkProbe(name, protocol, text, trial) {
   assert.ok(rows.every(r => ['event','timing','metrics','cancel_latency_ms'].includes(r[0])), 'unknown output');
   assert.equal(totals.length, 1, 'one summary');
   const m = fields(totals[0].slice(1),
-    'connections pauses peak_queue http wall_ms ru_maxrss_kib active_rss_kib idle_rss_kib cpu_us steps post_event_steps post_event_us pace_us log_us initial_socket_fds active_socket_fds idle_socket_fds');
-  if (trial !== undefined) assert.equal(m.trial,trial,'summary trial identity');
+    'connections pauses peak_queue http wall_ms ru_maxrss_kib active_rss_kib idle_rss_kib cpu_us steps post_event_steps post_event_us pace_us log_us initial_socket_fds active_socket_fds idle_socket_fds trial');
+  assert.equal(m.trial,trial ?? 0,'summary trial identity');
+  for (const field of rssFields) assert.ok(m[field] >= -1, 'invalid RSS '+field);
   assert.equal(m.http, version, 'negotiated protocol');
   assert.ok(m.peak_queue > 0 && m.peak_queue <= 65536, 'bounded application buffering');
   assert.equal(m.connections, mode === 'retry' ? 2 : 1, 'connection count');
@@ -127,6 +134,7 @@ function checkProbe(name, protocol, text, trial) {
     assert.ok(group.length >= 2 && group.every(r => r.length === 5), 'complete trace ' + a);
     assert.deepEqual(group[0].slice(3), ['1',''], 'one start ' + a);
     assert.equal(group.at(-1)[3], terminal, 'terminal ' + a);
+    assert.equal(group.at(-1)[4], terminal === '3' ? '[DONE]' : '', 'terminal payload ' + a);
     const chunks = group.slice(1,-1).map(r => {
       assert.equal(r[3], '2', 'only chunks between start and terminal');
       return r[4];
@@ -143,8 +151,8 @@ function checkProbe(name, protocol, text, trial) {
     const timeRows = timings.filter(r => r[2] === a);
     assert.equal(timeRows.length, 1, 'one timing per attempt');
     const t = fields(timeRows[0].slice(3),
-      'submit_us header_us start_us text_us cancel_us terminal_us engine connection new_connections handshake_us transfer_start_us http');
-    if (trial !== undefined) assert.equal(t.trial,trial,'timing trial identity');
+      'submit_us header_us start_us text_us cancel_us terminal_us engine connection new_connections handshake_us transfer_start_us http trial');
+    assert.equal(t.trial,trial ?? 0,'timing trial identity');
     assert.equal(t.http,version,'protocol per attempt');
     assert.ok(t.transfer_start_us > 0, 'per-handle first byte');
     assert.ok(t.engine > 0 && t.connection >= 0 && [0,1].includes(t.new_connections), 'connection identity');
@@ -156,9 +164,14 @@ function checkProbe(name, protocol, text, trial) {
     else assert.equal(t.cancel_us, -1, 'unexpected cancel');
     ordered.push(t.terminal_us);
     assert.ok(ordered.every((v,i) => v >= 0 && (!i || v >= ordered[i-1])), 'attempt clock order ' + a);
+    assert.ok(t.transfer_start_us <= t.terminal_us-t.submit_us, 'first byte attribution beyond terminal');
     assert.ok(t.terminal_us <= Math.round(m.wall_ms * 1000), 'terminal within case');
     times.push({request:Number(timeRows[0][1]), ...t});
   }
+  const cancellations = rows.filter(r => r[0] === 'cancel_latency_ms');
+  const expectedCancellations = times.filter(t => t.cancel_us >= 0)
+    .map(t => ['cancel_latency_ms', ((t.terminal_us-t.cancel_us)/1000).toFixed(3)]);
+  assert.deepEqual(cancellations,expectedCancellations,'cancellation latency');
   const connection = t => [t.engine,t.connection].join('/');
   assert.equal(times.reduce((v,t)=>v+t.new_connections,0),m.connections,'connection accounting');
   if (times.length > 1) assert.equal(connection(times[0]),connection(times[1]),'shared connection');
@@ -185,4 +198,4 @@ function checkProbe(name, protocol, text, trial) {
   return {metrics:m, times};
 }
 
-module.exports = {cases, submissions, checkWire, checkProbe};
+module.exports = {cases, submissions, checkWire, checkProbe, rssFields};

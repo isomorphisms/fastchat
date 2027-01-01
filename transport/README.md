@@ -145,6 +145,17 @@ CPU and RSS repeat on each attempt within a trial. Count those once per
 and reused connections. The trial count is a functional check of the design.
 Repeat batches to study tails. Never discard timeouts or failed cases.
 
+The checker expects `[DONE]` only on completed streams. Cancelled and
+uncertain streams have an empty terminal field. Timing and summary rows
+accept only the fields the probe writes. The checker derives trial identity
+and elapsed times from validated inputs.
+
+`rss-pairs.tsv` reports the number of usable pairs and the mean for each
+protocol by workload and RSS field. Each pair contributes once when both
+readings are available. A missing reading (−1) excludes only that pair
+for that field. Zero is a reading. With no usable pair the means are
+`NA`. The raw values remain in `trials.tsv`.
+
 The additional H3 runs separately drop every seventh incoming datagram after
 negotiation and blackhole the old connection until the request deadline.
 These cases test the recovery policy. They have no matched H2 loss estimate.
@@ -186,7 +197,7 @@ performance question or exercise the native Idriç FFI.
 4. Place `client.tsv` alongside `h2.server.tsv` and `h3.server.tsv`.
    Run the hosted Node checker `compare.js` with `--grade` and the absolute
    session directory. It rejects missing, extra, failed and reordered trials.
-   Preserve raw inputs and the resulting `trials.tsv` with the device record.
+   Preserve raw inputs, `trials.tsv` and `rss-pairs.tsv` with the device record.
    Successful replay alone cannot authenticate a physical device.
 
 ## Qualification limits

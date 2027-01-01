@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const assert = require('node:assert/strict');
 const {digest,withCertificate,capture} = require('./qualify.js');
 
-const {checkWire,checkProbe} = require('./observations.js');
+const {checkWire,checkProbe,rssFields} = require('./observations.js');
 const {setTimeout:sleep} = require('node:timers/promises');
 const pairs = ['23','32','32','23'];
 const workloads = ['single','multiplex','warm','cancel','loss-retry','slow-consumer'];
@@ -15,6 +15,21 @@ function trialId(pair,protocol,name) {
   const id = protocol + String(pair) + String(workloads.indexOf(name));
   assert.match(id,/^[23][0-3][0-5]$/);
   return Number(id);
+}
+
+// Process measurements belong to a whole trial, even when it has four
+// attempts. Match protocols within each pair before counting or averaging.
+function pairedRss(trials) {
+  const table = [['name','metric','usable_pairs','total_pairs','h2_mean_kib','h3_mean_kib']];
+  for (const name of workloads) {
+    for (const field of rssFields) {
+      const both = trials[name].filter(pair => pair[2][field] >= 0 && pair[3][field] >= 0);
+      const mean = protocol => both.length
+        ? both.reduce((sum,pair)=>sum+pair[protocol][field],0)/both.length : 'NA';
+      table.push([name,field,both.length,trials[name].length,mean(2),mean(3)]);
+    }
+  }
+  return table;
 }
 
 function grade(directory) {
@@ -28,6 +43,7 @@ function grade(directory) {
   const blocks = read('client.tsv').split(/^trial\t/m);
   assert.equal(blocks.shift(),'','unexpected preamble');
   const rows = [];
+  const trials = Object.fromEntries(workloads.map(name=>[name,pairs.map(()=>({}))]));
   const firstSingle = {};
   for (const [pair,order] of pairs.entries()) {
     for (const name of workloads) {
@@ -42,6 +58,7 @@ function grade(directory) {
         const wire = sessions.join('');
         checkWire(name,protocol,wire,id);
         const result = checkProbe(name,protocol,output,id);
+        trials[name][pair][protocol] = result.metrics;
         // Equal clocks are fine. A result from another trial, a re-labelled
         // clock or a foreign body must each fail on its own.
         if (name === 'single' && pair === 0) firstSingle[protocol] = {output,wire,id};
@@ -75,6 +92,7 @@ function grade(directory) {
   const keys = Object.keys(rows[0]);
   const table = [keys,...rows.map(r=>keys.map(k=>r[k]))];
   fs.writeFileSync(path.join(directory,'trials.tsv'),table.map(row=>row.join('\t')).join('\n')+'\n');
+  fs.writeFileSync(path.join(directory,'rss-pairs.tsv'),pairedRss(trials).map(row=>row.join('\t')).join('\n')+'\n');
   console.log('PASS',rows.length,'attempts across',pairs.length*workloads.length,'matched pairs');
   return rows.length;
 }
@@ -136,5 +154,5 @@ async function main() {
     physical_a1:'NOT_RUN'
   },null,2)+'\n');
 }
-module.exports = {grade,serve,pairs,workloads,trialId};
+module.exports = {grade,serve,pairs,workloads,trialId,pairedRss};
 if (require.main === module) main().catch(error=>{console.error(error); process.exitCode=1;});

@@ -61,6 +61,41 @@ if (phase === 'loss') {
   const without = r => input.replace(r,'');
   reject('missing request 1 data',check,input,without(/^event\t1\t1\t2\t.*\n/gm).replace(/post_event_steps=\d+/,'post_event_steps=6'),/ordered data/);
   reject('foreign payload',check,input,input.replace('alpha:1:0','beta:2:0'),/ordered data/);
+  reject('wrong completion marker',check,input,input.replace('[DONE]','[ERROR]'),/terminal payload/);
+  for (const [name,code] of [['cancel','4'],['loss-retry','6']]) {
+    const original = read(name+'.tsv');
+    const verify = text=>checkProbe(name,protocol,text);
+    const marker = 'event\t1\t1\t'+code+'\t';
+    reject('spurious completion after '+name,verify,original,
+      original.replace(marker,marker+'[DONE]'),/terminal payload/);
+    if (code === '4')
+      reject('missing cancellation time',verify,original,
+        original.replace(/^cancel_latency_ms\t.*\n/m,''),/cancellation latency/);
+  }
+  for (const field of ['first_text_us=-500','attempt=99','protocol=3']) {
+    reject('unexpected summary column '+field,check,input,
+      input.replace('metrics\t','metrics\t'+field+'\t'),/invalid field/);
+    reject('unexpected timing column '+field,check,input,
+      input.replace('timing\t1\t1\t','timing\t1\t1\t'+field+'\t'),/invalid field/);
+  }
+  reject('first byte after terminal',check,input,
+    input.replace(/transfer_start_us=\d+/,'transfer_start_us=99999999999'),/first byte attribution/);
+  for (const field of ['ru_maxrss_kib','active_rss_kib','idle_rss_kib']) {
+    const sample = new RegExp(field+'=-?[0-9]+');
+    check(input.replace(sample,field+'=-1'));
+    reject('negative '+field,check,input,input.replace(sample,field+'=-90'),/invalid RSS/);
+  }
+  const {pairedRss,workloads} = require('./compare.js');
+  const sample = value=>({active_rss_kib:value,idle_rss_kib:42,ru_maxrss_kib:-1});
+  const controls = [[10,20],[100,-1],[-1,400],[0,30]]
+    .map(([left,right])=>({2:sample(left),3:sample(right)}));
+  const table = pairedRss(Object.fromEntries(workloads.map(name=>[name,controls])));
+  assert.deepEqual(table.filter(row=>row[0]==='multiplex'),[
+    ['multiplex','ru_maxrss_kib',0,4,'NA','NA'],
+    ['multiplex','active_rss_kib',2,4,5,25],
+    ['multiplex','idle_rss_kib',4,4,42,42]
+  ]);
+  console.log('PASS matched RSS counts, asymmetric missing samples and zero');
   reject('swapped replies',check,input,input.replace(/alpha:1|beta:2/g,t=>t==='alpha:1'?'beta:2':'alpha:1'),/ordered data/);
   reject('reordered chunks',check,input,input.replace(/beta:2:[02]/g,t=>t.endsWith('0')?'beta:2:2':'beta:2:0'),/ordered data/);
   reject('absent clock',check,input,without(/\theader_us=\d+/),/required field header_us/);
