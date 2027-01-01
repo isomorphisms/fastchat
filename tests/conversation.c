@@ -186,6 +186,52 @@ static void arena_reuse_case(void) {
     puts("PASS shared response arena reuses reserved tail across attempts and replay");
 }
 
+/* FC02 seals a range. A later reply may use the rest of the same file. */
+static void arena_boundary_cases(void) {
+    static const size_t lengths[] ← {1, 65534, 65535, 65536};
+    static unsigned char second[65536];
+    memset(second, 'b', sizeof(second));
+    for (size_t i ← 0; i < 4; i ← i + 1) {
+        Conversation conversation;
+        char path[64];
+        fresh_conversation(&conversation, path);
+        feed_bytes(&conversation, (const unsigned char *)"a", 1);
+        finish_conversation(&conversation);
+        assert(conversation.measurements.reserve_calls == 1);
+        assert(conversation.measurements.reserve_bytes == 65536);
+        assert(submit_text(&conversation, "next", 4) == FC_OK);
+        assert(admit_event(&conversation, conversation.request, conversation.attempt, START) == FC_OK);
+        size_t length ← lengths[i];
+        feed_bytes(&conversation, second, length);
+        finish_conversation(&conversation);
+        uint64_t end ← 1 + length;
+        uint64_t blocks ← end > 65536 ? 2 : 1;
+        struct stat status;
+        assert(fstat(conversation.response, &status) == 0);
+        assert((uint64_t)status.st_size == blocks * 65536);
+        assert(conversation.measurements.reserve_calls == blocks);
+        assert(conversation.measurements.reserve_bytes == (uint64_t)status.st_size);
+        assert(conversation.measurements.data_bytes == end);
+        conversation_close(&conversation);
+
+        assert(conversation_open(&conversation, path) == FC_OK);
+        assert(conversation.phase == COMPLETED && conversation.response_base == 1);
+        assert(conversation.arena_high_water == end);
+        assert(conversation.arena_capacity == blocks * 65536);
+        assert(conversation.measurements.reserve_calls == 0);
+        expect_bytes(&conversation, second, length);
+        /* A byte in the earlier sealed range still belongs to its own CRC. */
+        assert(pwrite(conversation.response, "x", 1, 0) == 1);
+        assert(fsync(conversation.response) == 0);
+        conversation_close(&conversation);
+        assert(conversation_open(&conversation, path) == FC_CORRUPT);
+        assert(conversation.poisoned && !conversation.extents.eligible);
+        conversation_close(&conversation);
+        remove_directory(path);
+    }
+    puts("PASS FC02 reservation and sealed ranges at 2, 65535, 65536 and 65537 bytes");
+}
+
 /* Mutate real records, then repair their CRCs so each refusal exercises
    semantic admission rather than an accidental checksum failure. */
 static void stamp(unsigned char *record) {
@@ -333,6 +379,9 @@ static void interrupted_cases(void) {
     assert(admit_event(&conversation, conversation.request, conversation.attempt, START) == FC_OK);
     feed_bytes(&conversation, (const unsigned char *)"replacement", 11);
     finish_conversation(&conversation);
+    expect_bytes(&conversation, (const unsigned char *)"replacement", 11);
+    conversation_close(&conversation);
+    assert(conversation_open(&conversation, path) == FC_OK && conversation.phase == COMPLETED);
     expect_bytes(&conversation, (const unsigned char *)"replacement", 11);
     conversation_close(&conversation);
     remove_directory(path);
@@ -909,6 +958,7 @@ int main(int argc, char **argv) {
     prefix_visibility_case();
     response_cases();
     arena_reuse_case();
+    arena_boundary_cases();
     replay_contract_cases();
     cancellation_cases();
     interrupted_cases();
